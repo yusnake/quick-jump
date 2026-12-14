@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target/
+/mft_service/target/
+/hook_dll/target/
+**/target/
+
+# Compiled binaries & release bundles (distributed via GitHub Releases)
+/*.exe
+/*.dll
+/*.pdb
+/dist/
+/installer/Output/
+
+# Local user runtime data & caches (never commit personal configs or MFT index)
+/config.toml
+/recent.toml
+/index.qjc
+/index.qjc.tmp
+/crash.log
+*.log
+*.tmp
