@@ -27,7 +27,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_APARTMENTTHREADED, IServiceProvider,
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, IServiceProvider,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -58,9 +58,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, IFolderView, IPersistFolder2, IShellBrowser, IShellWindows,
-    IWebBrowser2, SHGetPathFromIDListW, ShellExecuteExW, ShellExecuteW, ShellWindows,
-    Shell_NotifyIconW, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, NIF_ICON,
-    NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SEE_MASK_INVOKEIDLIST,
+    IWebBrowser2, SHGetPathFromIDListW, ShellExecuteExW, ShellWindows, Shell_NotifyIconW,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, NIF_ICON, NIF_MESSAGE, NIF_TIP,
+    NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC,
     SHELLEXECUTEINFOW, SID_STopLevelBrowser, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -2436,7 +2436,7 @@ pub fn open_target(target: &str, kind: &ShortcutKind, cfg: &AppConfig) {
     }
 
     match kind {
-        ShortcutKind::Folder => {
+        ShortcutKind::Folder if !Path::new(trimmed).is_file() => {
             if let Some(fm) = cfg.active_file_manager() {
                 launch_file_manager(fm, trimmed, None);
                 return;
@@ -2453,14 +2453,14 @@ pub fn open_target(target: &str, kind: &ShortcutKind, cfg: &AppConfig) {
             open_with_shell(trimmed);
         }
         ShortcutKind::Cmd => {
-            // 带参数命令直接拆给 ShellExecuteW（如 rundll32.exe sysdm.cpl,...），绝不闪黑框 cmd
+            // 带参数命令直接拆给 ShellExecuteExW（如 rundll32.exe sysdm.cpl,...），绝不闪黑框 cmd
             if let Some((prog, args)) = trimmed.split_once(' ') {
                 open_with_shell_args(prog.trim(), args.trim());
             } else {
                 open_with_shell(trimmed);
             }
         }
-        ShortcutKind::Url | ShortcutKind::App => {
+        ShortcutKind::Folder | ShortcutKind::Url | ShortcutKind::App => {
             open_with_shell(trimmed);
         }
     }
@@ -2491,22 +2491,55 @@ pub fn reveal_in_explorer(path: &str) {
         .spawn();
 }
 
-fn shell_execute(verb: &str, file: &str, args: Option<&str>) {
-    let verb_w = to_wide(verb);
+/// 严格对齐 Windows 资源管理器双击行为：
+/// 1. 在 STA COM 上下文内调用 `ShellExecuteExW(..., SEE_MASK_NOASYNC)`，保证 UWP/Photos/DelegateExecute 正常激活；
+/// 2. `verb = None` 传 `NULL` 而非写死 `"open"`，自动走各扩展名注册的默认动词（如 PBrush 的 `edit`、WMP 的 `play`）；
+/// 3. 本地文件自动设置工作目录为父目录，无默认关联时自动回退系统原生 `openas`（选择打开方式）对话框。
+fn shell_execute(verb: Option<&str>, file: &str, args: Option<&str>) -> bool {
+    let verb_w = verb.map(to_wide);
+    let verb_ptr = verb_w
+        .as_ref()
+        .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
     let file_w = to_wide(file);
     let args_w = args.map(to_wide);
     let args_ptr = args_w
         .as_ref()
         .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+
+    let p = Path::new(file);
+    let dir_w = if p.is_file() {
+        p.parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| to_wide(&d.to_string_lossy()))
+    } else {
+        None
+    };
+    let dir_ptr = dir_w
+        .as_ref()
+        .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+
     unsafe {
-        let _ = ShellExecuteW(
-            None,
-            PCWSTR(verb_w.as_ptr()),
-            PCWSTR(file_w.as_ptr()),
-            args_ptr,
-            PCWSTR::null(),
-            SW_SHOW,
-        );
+        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC,
+            lpVerb: verb_ptr,
+            lpFile: PCWSTR(file_w.as_ptr()),
+            lpParameters: args_ptr,
+            lpDirectory: dir_ptr,
+            nShow: SW_SHOW.0,
+            ..Default::default()
+        };
+        let mut ok = ShellExecuteExW(&mut sei).is_ok();
+        if !ok && verb.is_none() && p.is_file() {
+            let openas_w = to_wide("openas");
+            sei.lpVerb = PCWSTR(openas_w.as_ptr());
+            ok = ShellExecuteExW(&mut sei).is_ok();
+        }
+        if com_hr.is_ok() {
+            CoUninitialize();
+        }
+        ok
     }
 }
 
@@ -2515,11 +2548,11 @@ pub fn run_as_admin(target: &str) {
     // 兼容带参数的系统命令（如 rundll32.exe sysdm.cpl,...），仅当整体非现有文件路径时拆分参数
     if !Path::new(trimmed).exists() {
         if let Some((prog, args)) = trimmed.split_once(' ') {
-            shell_execute("runas", prog.trim(), Some(args.trim()));
+            shell_execute(Some("runas"), prog.trim(), Some(args.trim()));
             return;
         }
     }
-    shell_execute("runas", trimmed, None);
+    shell_execute(Some("runas"), trimmed, None);
 }
 
 pub fn open_properties(path: &str) {
@@ -2563,11 +2596,11 @@ pub fn open_terminal_in_dir(dir: &str) {
 }
 
 pub fn open_with_shell(target: &str) {
-    shell_execute("open", target, None);
+    let _ = shell_execute(None, target, None);
 }
 
 pub fn open_with_shell_args(file: &str, args: &str) {
-    shell_execute("open", file, Some(args));
+    let _ = shell_execute(None, file, Some(args));
 }
 
 /// 枚举 Windows 注册表 App Paths（HKLM + HKCU）中已注册的可执行程序（供软件索引使用）
@@ -2829,5 +2862,16 @@ mod tests {
             ),
             vec![r"/select=D:\Tools\readme.md"]
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn live_test_open_png_default_app() {
+        let png = r"D:\Tools\quick-jump\assets\app_icon_256.png";
+        assert!(Path::new(png).exists());
+        let ok = std::thread::spawn(move || shell_execute(None, png, None))
+            .join()
+            .unwrap();
+        assert!(ok, "ShellExecuteExW(NULL verb) failed to open PNG!");
     }
 }
