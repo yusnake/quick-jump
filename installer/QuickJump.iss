@@ -67,7 +67,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 ; 锁定服务与 32/64 位钩子文件 ACL 并安装/启动 QuickJumpMft 只读服务
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""$dir = '{app}'; $sid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value; foreach ($n in @('quick-jump-mft.exe','quick_jump_hook.dll','quick_jump_hook_x86.dll','quick-jump-hook32.exe')) {{ $p = Join-Path $dir $n; if (Test-Path $p) {{ & icacls $p /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' '*S-1-5-32-545:(RX)' | Out-Null }} }}; & (Join-Path $dir 'quick-jump-mft.exe') --reinstall --allow-sid $sid"""; StatusMsg: "正在锁定文件权限并安装 NTFS MFT 实时索引服务..."; Flags: runhidden waituntilterminated; Tasks: installmft
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""$dir = '{app}'; $sid = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value; foreach ($n in @('quick-jump-mft.exe','quick_jump_hook.dll','quick_jump_hook_x86.dll','quick-jump-hook32.exe')) {{ $p = Join-Path $dir $n; if (Test-Path $p) {{ & icacls $p /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' '*S-1-5-32-545:(RX)' | Out-Null } }; & (Join-Path $dir 'quick-jump-mft.exe') --reinstall --allow-sid $sid"""; StatusMsg: "正在锁定文件权限并安装 NTFS MFT 实时索引服务..."; Flags: runhidden waituntilterminated; Tasks: installmft
 ; 以普通桌面用户身份启动 QuickJump（绝不以管理员权限运行主界面！）
 Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
