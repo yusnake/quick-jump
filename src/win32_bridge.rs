@@ -68,7 +68,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyMenu, DispatchMessageW, EnumChildWindows, EnumWindows, FindWindowExW,
     FindWindowW, GetClassNameW, GetCursorPos, GetDlgItem, GetForegroundWindow, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindow, IsWindowVisible, LoadIconW, LoadImageW, PostMessageW, RegisterClassW,
+    IsWindow, IsWindowVisible, KillTimer, LoadIconW, LoadImageW, PostMessageW, RegisterClassW,
     RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TrackPopupMenu,
     TranslateMessage, UnhookWindowsHookEx, CW_USEDEFAULT, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
@@ -88,6 +88,7 @@ const BM_CLICK_MSG: u32 = 0x00F5;
 
 const WM_TRAY_ICON: u32 = WM_APP + 101;
 const TIMER_DIALOG_WATCH: usize = 1;
+const TIMER_DIALOG_FAST_PROBE: usize = 2;
 
 const MENU_OPEN_LAUNCHER: usize = 1001;
 const MENU_OPEN_SETTINGS: usize = 1002;
@@ -247,6 +248,9 @@ static DLG_HIDE_HOOK: AtomicIsize = AtomicIsize::new(0);
 static DLG_LOC_HOOK: AtomicIsize = AtomicIsize::new(0);
 static DLG_MOVE_HOOK: AtomicIsize = AtomicIsize::new(0);
 static LAST_POLLED_IDLE_FG: AtomicIsize = AtomicIsize::new(0);
+static TRAY_MSG_HWND: AtomicIsize = AtomicIsize::new(0);
+static PENDING_DIALOG_HWND: AtomicIsize = AtomicIsize::new(0);
+static PENDING_DIALOG_TICKS: AtomicU32 = AtomicU32::new(0);
 
 /// 仅对当前吸合的单个文件对话框进程按需挂定向 WinEventHook（平时 0 全系统 LOCATIONCHANGE 噪声！）
 unsafe fn install_dialog_hooks(dlg: HWND) {
@@ -401,8 +405,9 @@ pub fn start_win32_bridge(tx: Sender<AppEvent>, double_ctrl_ms: u64) {
         )
         .unwrap_or_default();
 
+        TRAY_MSG_HWND.store(tray_hwnd.0 as isize, Ordering::SeqCst);
         add_tray_icon(tray_hwnd);
-        // 300ms 轻量定时检查对话框存活/位置兜底（只检查单个 HWND，几乎 0 CPU）
+        // 300ms 轻量定时检查对话框存活/位置兜底（非对话框窗口走零系统调用快路径，静置 0 CPU）
         SetTimer(Some(tray_hwnd), TIMER_DIALOG_WATCH, 300, None);
 
         // 2. 安装低级键盘钩子（检测纯双击 Ctrl 与 Ctrl+G）
@@ -526,6 +531,8 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_TIMER => {
             if wparam.0 == TIMER_DIALOG_WATCH {
                 poll_active_dialog_health();
+            } else if wparam.0 == TIMER_DIALOG_FAST_PROBE {
+                tick_fast_dialog_probe();
             }
             LRESULT(0)
         }
@@ -738,9 +745,24 @@ unsafe extern "system" fn win_event_proc(
                     let _ = tx.send(AppEvent::HideLauncher);
                 }
             }
+            // 现代 IFileOpenDialog 在 EVENT_SYSTEM_FOREGROUND 触发瞬间往往尚未完成可见性/DUI 子控件初始化，
+            // 若此刻判定尚未就绪，绝不可缓存锁死，而是启动 25ms 短脉冲探测，在对话框显现瞬间（0~25ms）立刻秒吸合！
             if is_file_dialog(hwnd) {
+                stop_fast_dialog_probe();
+                LAST_POLLED_IDLE_FG.store(hwnd.0 as isize, Ordering::Relaxed);
                 attach_dialog(hwnd);
+            } else if get_class_name(hwnd) == "#32770" {
+                let prev = ACTIVE_DIALOG_HWND.swap(0, Ordering::SeqCst);
+                if prev != 0 {
+                    uninstall_dialog_hooks();
+                    if let Some(tx) = EVENT_TX.get() {
+                        let _ = tx.send(AppEvent::DialogDetached);
+                    }
+                }
+                LAST_POLLED_IDLE_FG.store(0, Ordering::Relaxed);
+                start_fast_dialog_probe(hwnd);
             } else {
+                stop_fast_dialog_probe();
                 let prev = ACTIVE_DIALOG_HWND.swap(0, Ordering::SeqCst);
                 if prev != 0 {
                     uninstall_dialog_hooks();
@@ -820,10 +842,69 @@ unsafe extern "system" fn win_event_proc(
     }
 }
 
+unsafe fn start_fast_dialog_probe(hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    if raw == 0 || ACTIVE_DIALOG_HWND.load(Ordering::SeqCst) == raw {
+        return;
+    }
+    if PENDING_DIALOG_HWND.load(Ordering::Relaxed) == raw {
+        return;
+    }
+    PENDING_DIALOG_HWND.store(raw, Ordering::Relaxed);
+    PENDING_DIALOG_TICKS.store(0, Ordering::Relaxed);
+    let tray = TRAY_MSG_HWND.load(Ordering::Relaxed);
+    if tray != 0 {
+        SetTimer(Some(HWND(tray as *mut _)), TIMER_DIALOG_FAST_PROBE, 25, None);
+    }
+}
+
+unsafe fn stop_fast_dialog_probe() {
+    PENDING_DIALOG_HWND.store(0, Ordering::Relaxed);
+    PENDING_DIALOG_TICKS.store(0, Ordering::Relaxed);
+    let tray = TRAY_MSG_HWND.load(Ordering::Relaxed);
+    if tray != 0 {
+        let _ = KillTimer(Some(HWND(tray as *mut _)), TIMER_DIALOG_FAST_PROBE);
+    }
+}
+
+unsafe fn tick_fast_dialog_probe() {
+    let pending_raw = PENDING_DIALOG_HWND.load(Ordering::Relaxed);
+    if pending_raw == 0 {
+        stop_fast_dialog_probe();
+        return;
+    }
+    let h = HWND(pending_raw as *mut _);
+    if !IsWindow(Some(h)).as_bool() || ACTIVE_DIALOG_HWND.load(Ordering::SeqCst) == pending_raw {
+        stop_fast_dialog_probe();
+        return;
+    }
+    if is_file_dialog(h) && GetForegroundWindow() == h {
+        if let Some(r) = get_window_screen_rect(h) {
+            if r.width() >= 200 && r.height() >= 150 {
+                stop_fast_dialog_probe();
+                LAST_POLLED_IDLE_FG.store(pending_raw, Ordering::Relaxed);
+                attach_dialog(h);
+                return;
+            }
+        }
+    }
+    let ticks = PENDING_DIALOG_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    // 最多探测 80 次（2.0 秒）：若为普通弹窗（如确认框 #32770），超时停表并缓存进省电快路径，恢复 0 CPU
+    if ticks >= 80 {
+        stop_fast_dialog_probe();
+        LAST_POLLED_IDLE_FG.store(pending_raw, Ordering::Relaxed);
+    }
+}
+
 unsafe fn attach_dialog(hwnd: HWND) {
     let Some(rect) = get_window_screen_rect(hwnd) else {
+        start_fast_dialog_probe(hwnd);
         return;
     };
+    if rect.width() < 200 || rect.height() < 150 {
+        start_fast_dialog_probe(hwnd);
+        return;
+    }
     let dlg_raw = hwnd.0 as isize;
     ACTIVE_DIALOG_HWND.store(dlg_raw, Ordering::SeqCst);
     RECENT_DIALOG_HWND.store(dlg_raw, Ordering::SeqCst);
@@ -880,18 +961,25 @@ unsafe fn poll_active_dialog_health() {
             0
         };
 
-        // 极致静置省电快路径：无活跃对话框且无近期联动目标时，前台窗口未变化直接 0 syscall 返回！
+        // 极致静置省电快路径：无活跃对话框且无近期联动目标时，非对话框前台窗口未变化直接 0 syscall 返回！
         if recent_dlg == 0 && fg_raw == LAST_POLLED_IDLE_FG.load(Ordering::Relaxed) {
             return;
         }
-        LAST_POLLED_IDLE_FG.store(fg_raw, Ordering::Relaxed);
 
         if is_file_dialog(fg) {
+            stop_fast_dialog_probe();
+            LAST_POLLED_IDLE_FG.store(fg_raw, Ordering::Relaxed);
             attach_dialog(fg);
-        } else if recent_dlg != 0 {
-            if let Some(matched) = match_auto_switch_manager(fg) {
-                // 用户停留在已启用联动的文件管理器中继续翻目录/切标签时，后台实时静默同步给后台文件对话框！
-                trigger_silent_bg_sync(recent_dlg, fg, matched, false);
+        } else if get_class_name(fg) == "#32770" {
+            // 正在初始化的 #32770 绝不能写入 LAST_POLLED_IDLE_FG 锁死，交给 25ms 短脉冲探测接管！
+            start_fast_dialog_probe(fg);
+        } else {
+            LAST_POLLED_IDLE_FG.store(fg_raw, Ordering::Relaxed);
+            if recent_dlg != 0 {
+                if let Some(matched) = match_auto_switch_manager(fg) {
+                    // 用户停留在已启用联动的文件管理器中继续翻目录/切标签时，后台实时静默同步给后台文件对话框！
+                    trigger_silent_bg_sync(recent_dlg, fg, matched, false);
+                }
             }
         }
         return;
@@ -900,6 +988,7 @@ unsafe fn poll_active_dialog_health() {
     let dlg_hwnd = HWND(cur as *mut _);
     if !IsWindow(Some(dlg_hwnd)).as_bool() || !IsWindowVisible(dlg_hwnd).as_bool() {
         ACTIVE_DIALOG_HWND.store(0, Ordering::SeqCst);
+        LAST_POLLED_IDLE_FG.store(0, Ordering::Relaxed);
         uninstall_dialog_hooks();
         if RECENT_DIALOG_HWND.load(Ordering::SeqCst) == cur {
             RECENT_DIALOG_HWND.store(0, Ordering::SeqCst);
@@ -913,6 +1002,7 @@ unsafe fn poll_active_dialog_health() {
     let fg = GetForegroundWindow();
     if fg != dlg_hwnd && !is_own_window(fg) {
         ACTIVE_DIALOG_HWND.store(0, Ordering::SeqCst);
+        LAST_POLLED_IDLE_FG.store(0, Ordering::Relaxed);
         uninstall_dialog_hooks();
         if match_auto_switch_manager(fg).is_none() && !is_shell_transient_window(fg) {
             RECENT_DIALOG_HWND.store(0, Ordering::SeqCst);
