@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8,
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use windows::core::{BOOL, Interface, PCSTR, PCWSTR};
+use windows::core::{BOOL, BSTR, Interface, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HMODULE, HWND,
-    INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
+    HINSTANCE, HLOCAL, HMODULE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
@@ -22,13 +22,22 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
+    TOKEN_USER, TokenElevation, TokenUser,
+};
 use windows::Win32::Storage::FileSystem::{
     GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, IServiceProvider,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, IDataObject,
+    IServiceProvider, CLSCTX_ALL, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+    COINIT_DISABLE_OLE1DDE,
 };
+use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY, DROPEFFECT_LINK};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
@@ -42,8 +51,9 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_SZ,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, CreateMutexW, GetCurrentThreadId, IsWow64Process, OpenProcess,
-    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, CreateMutexW, GetCurrentProcess, GetCurrentThreadId, IsWow64Process,
+    OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationValuePattern, SetWinEventHook, TreeScope_Children,
@@ -52,41 +62,49 @@ use windows::Win32::UI::Accessibility::{
     UIA_ToolBarControlTypeId, UIA_ValuePatternId, UnhookWinEvent, HWINEVENTHOOK,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-    VK_CONTROL, VK_D, VK_G, VK_LCONTROL, VK_MENU, VK_RCONTROL, VK_RETURN, VK_V,
+    GetAsyncKeyState, ReleaseCapture, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_D, VK_G, VK_LBUTTON, VK_LCONTROL,
+    VK_MENU, VK_RCONTROL, VK_RETURN, VK_V,
 };
-use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, IFolderView, IPersistFolder2, IShellBrowser, IShellWindows,
-    IWebBrowser2, SHGetPathFromIDListW, ShellExecuteExW, ShellWindows, Shell_NotifyIconW,
-    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, NIF_ICON, NIF_MESSAGE, NIF_TIP,
-    NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC,
-    SHELLEXECUTEINFOW, SID_STopLevelBrowser, SIGDN_FILESYSPATH,
+    FileOpenDialog, IFileOpenDialog, IFolderView, IPersistFolder2, IShellBrowser, IShellDispatch2,
+    IShellFolder, IShellFolderViewDual, IShellWindows, IWebBrowser2, SHBindToParent, SHDoDragDrop,
+    SHGetPathFromIDListW, SHParseDisplayName, ShellExecuteExW, ShellWindows, Shell_NotifyIconW,
+    CSIDL_DESKTOP, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, NIF_ICON, NIF_MESSAGE,
+    NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC,
+    SHELLEXECUTEINFOW, SID_STopLevelBrowser, SIGDN_FILESYSPATH, SVGIO_BACKGROUND, SWC_DESKTOP,
+    SWFO_NEEDDISPATCH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BringWindowToTop, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DispatchMessageW, EnumChildWindows, EnumWindows, FindWindowExW,
-    FindWindowW, GetClassNameW, GetCursorPos, GetDlgItem, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindow, IsWindowVisible, KillTimer, LoadIconW, LoadImageW, PostMessageW, RegisterClassW,
-    RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TrackPopupMenu,
-    TranslateMessage, UnhookWindowsHookEx, CW_USEDEFAULT, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE,
-    GWL_STYLE, HHOOK, HICON, HOOKPROC, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDI_APPLICATION, IDOK,
-    IMAGE_ICON, KBDLLHOOKSTRUCT, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, SMTO_ABORTIFHUNG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WH_CALLWNDPROC,
-    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_COMMAND, WM_ENDSESSION,
-    WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON,
-    WM_SETTEXT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
+    AppendMenuW, BringWindowToTop, CallNextHookEx, ChangeWindowMessageFilterEx, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, EnumChildWindows, EnumWindows,
+    FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetDlgItem, GetForegroundWindow,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer, LoadIconW, LoadImageW,
+    PostMessageW, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, CW_USEDEFAULT, EVENT_OBJECT_DESTROY,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, GWL_STYLE, HHOOK, HICON, HOOKPROC, HWND_TOPMOST,
+    ICON_BIG, ICON_SMALL, IDI_APPLICATION, IDOK, IMAGE_ICON, KBDLLHOOKSTRUCT, LR_DEFAULTCOLOR,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, SMTO_ABORTIFHUNG,
+    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WH_CALLWNDPROC, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_ENDSESSION, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON, WM_SETTEXT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_THICKFRAME,
 };
 
 const BM_CLICK_MSG: u32 = 0x00F5;
 
 const WM_TRAY_ICON: u32 = WM_APP + 101;
+/// 专用于跨 UIPI 安全唤醒已运行的管理员实例（仅开放此单项消息，绝不放行 WM_COMMAND）
+const WM_WAKE_LAUNCHER: u32 = WM_APP + 102;
+const ELEVATED_TASK_NAME: &str = "QuickJumpElevated";
+const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 const TIMER_DIALOG_WATCH: usize = 1;
 const TIMER_DIALOG_FAST_PROBE: usize = 2;
 
@@ -147,6 +165,7 @@ pub enum AppEvent {
 static EVENT_TX: OnceLock<Sender<AppEvent>> = OnceLock::new();
 static LAUNCHER_HWND: AtomicIsize = AtomicIsize::new(0);
 static DOCKBAR_HWND: AtomicIsize = AtomicIsize::new(0);
+static DRAG_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static ACTIVE_DIALOG_HWND: AtomicIsize = AtomicIsize::new(0);
 static RECENT_DIALOG_HWND: AtomicIsize = AtomicIsize::new(0);
 static RECENT_DIALOG_TS_MS: AtomicU64 = AtomicU64::new(0);
@@ -191,30 +210,117 @@ pub fn launcher_hwnd() -> isize {
     LAUNCHER_HWND.load(Ordering::SeqCst)
 }
 
-/// 确保全局仅运行一个 QuickJump 实例；若已有实例在后台运行，则直接唤醒主搜索窗后优雅退出
-pub fn ensure_single_instance() -> bool {
-    let name = to_wide("Local\\QuickJump_SingleInstance_v1");
-    unsafe {
-        let Ok(handle) = CreateMutexW(None, true, PCWSTR(name.as_ptr())) else {
-            return true;
-        };
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let cls = to_wide("QuickJumpTrayMsgWnd");
-            if let Ok(existing) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
-                if !existing.0.is_null() {
-                    let _ = PostMessageW(
-                        Some(existing),
-                        WM_COMMAND,
-                        WPARAM(MENU_OPEN_LAUNCHER),
-                        LPARAM(0),
-                    );
-                }
-            }
-            let _ = CloseHandle(handle);
+/// 检测当前 QuickJump 进程是否以管理员权限（High-IL / TokenElevation）运行（缓存结果，零重复开销）
+pub fn is_current_process_elevated() -> bool {
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(|| unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
             return false;
         }
-        SINGLE_INSTANCE_MUTEX.store(handle.0 as isize, Ordering::SeqCst);
-        true
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    })
+}
+
+/// 读取当前登录用户的 SID 字符串（如 `S-1-5-21-...`），供计划任务 XML 与跨权限共享内存 SDDL 共用
+pub fn current_user_sid() -> Option<String> {
+    static USER_SID: OnceLock<Option<String>> = OnceLock::new();
+    USER_SID
+        .get_or_init(|| unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return None;
+            }
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            if needed == 0 {
+                let _ = CloseHandle(token);
+                return None;
+            }
+            let mut buf = vec![0u8; needed as usize];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr() as *mut _),
+                needed,
+                &mut needed,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            if !ok {
+                return None;
+            }
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut sid_ptr = PWSTR::null();
+            if ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr).is_err() || sid_ptr.is_null() {
+                return None;
+            }
+            let sid_str = sid_ptr.to_string().ok();
+            let _ = LocalFree(Some(HLOCAL(sid_ptr.0 as *mut _)));
+            sid_str
+        })
+        .clone()
+}
+
+/// 唤醒已在后台运行的 QuickJump 实例（兼容普通权限唤醒管理员实例，走白名单 WM_WAKE_LAUNCHER）
+unsafe fn wake_existing_instance() {
+    let cls = to_wide("QuickJumpTrayMsgWnd");
+    if let Ok(existing) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
+        if !existing.0.is_null() {
+            let _ = PostMessageW(Some(existing), WM_WAKE_LAUNCHER, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// 释放当前进程持有的单实例互斥锁（供提权 / 降权无缝切换接力前释放句柄）
+pub fn release_single_instance_mutex() {
+    let raw = SINGLE_INSTANCE_MUTEX.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            let _ = CloseHandle(HANDLE(raw as *mut _));
+        }
+    }
+}
+
+/// 确保全局仅运行一个 QuickJump 实例；`wait_ms > 0` 时等待正在退出的旧实例释放互斥锁（提权/降权切换专用）；
+/// 兼容 High-IL 已创建互斥锁导致 Medium-IL 收到 `ERROR_ACCESS_DENIED` 的场景（绝不重复起双进程）。
+pub fn ensure_single_instance_with_wait(wait_ms: u64) -> bool {
+    let name = to_wide("Local\\QuickJump_SingleInstance_v1");
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        unsafe {
+            match CreateMutexW(None, true, PCWSTR(name.as_ptr())) {
+                Ok(handle) => {
+                    if GetLastError() != ERROR_ALREADY_EXISTS {
+                        SINGLE_INSTANCE_MUTEX.store(handle.0 as isize, Ordering::SeqCst);
+                        return true;
+                    }
+                    let _ = CloseHandle(handle);
+                }
+                Err(_) => {
+                    if GetLastError() != ERROR_ACCESS_DENIED {
+                        return true;
+                    }
+                }
+            }
+            if Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            wake_existing_instance();
+            return false;
+        }
     }
 }
 
@@ -406,6 +512,8 @@ pub fn start_win32_bridge(tx: Sender<AppEvent>, double_ctrl_ms: u64) {
         .unwrap_or_default();
 
         TRAY_MSG_HWND.store(tray_hwnd.0 as isize, Ordering::SeqCst);
+        // 仅向普通权限进程放行无害的 WM_WAKE_LAUNCHER（桌面快捷方式唤醒用），绝不放行 WM_COMMAND
+        let _ = ChangeWindowMessageFilterEx(tray_hwnd, WM_WAKE_LAUNCHER, MSGFLT_ALLOW, None);
         add_tray_icon(tray_hwnd);
         // 300ms 轻量定时检查对话框存活/位置兜底（非对话框窗口走零系统调用快路径，静置 0 CPU）
         SetTimer(Some(tray_hwnd), TIMER_DIALOG_WATCH, 300, None);
@@ -459,7 +567,11 @@ unsafe fn add_tray_icon(hwnd: HWND) {
     let cx = GetSystemMetrics(SM_CXSMICON).max(16);
     let cy = GetSystemMetrics(SM_CYSMICON).max(16);
     nid.hIcon = load_app_icon(cx, cy);
-    let tip = to_wide("QuickJump v1.0 - 双击 Ctrl 快速访问");
+    let tip = to_wide(if is_current_process_elevated() {
+        "QuickJump v1.2 (管理员) - 双击 Ctrl 快速访问"
+    } else {
+        "QuickJump v1.2 - 双击 Ctrl 快速访问"
+    });
     let copy_len = tip.len().min(nid.szTip.len());
     nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
@@ -488,6 +600,12 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
             } else if event == WM_RBUTTONUP {
                 show_tray_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_WAKE_LAUNCHER => {
+            if let Some(tx) = EVENT_TX.get() {
+                let _ = tx.send(AppEvent::ToggleLauncher);
             }
             LRESULT(0)
         }
@@ -738,9 +856,12 @@ unsafe extern "system" fn win_event_proc(
             if is_own_window(hwnd) {
                 return;
             }
-            // 用户切到其他软件时，自动收起全局快速访问悬浮窗
+            // 用户切到其他软件时，自动收起全局快速访问悬浮窗（原生拖放进行中除外）
             let launcher_raw = LAUNCHER_HWND.load(Ordering::SeqCst);
-            if launcher_raw != 0 && is_hwnd_visible(launcher_raw) {
+            if !DRAG_IN_FLIGHT.load(Ordering::SeqCst)
+                && launcher_raw != 0
+                && is_hwnd_visible(launcher_raw)
+            {
                 if let Some(tx) = EVENT_TX.get() {
                     let _ = tx.send(AppEvent::HideLauncher);
                 }
@@ -829,6 +950,7 @@ unsafe extern "system" fn win_event_proc(
             let cur = ACTIVE_DIALOG_HWND.load(Ordering::SeqCst);
             if cur != 0 && hwnd.0 as isize == cur {
                 ACTIVE_DIALOG_HWND.store(0, Ordering::SeqCst);
+                LAST_POLLED_IDLE_FG.store(0, Ordering::Relaxed);
                 uninstall_dialog_hooks();
                 if RECENT_DIALOG_HWND.load(Ordering::SeqCst) == cur {
                     RECENT_DIALOG_HWND.store(0, Ordering::SeqCst);
@@ -1625,14 +1747,50 @@ unsafe fn switch_dialog_path_via_hook(dlg: HWND, dir_str: &str) -> bool {
     const SHMEM_SIZE: usize = 4096;
     let map_name = format!("Local\\QuickJump_Nav_{:X}", hwnd_u32);
     let wide_map = to_wide(&map_name);
-    let Ok(hmap) = CreateFileMappingW(
+
+    // 管理员模式下为共享内存显式赋当前用户 Medium-IL 标签，保证普通权限应用（浏览器/微信/编辑器）的对话框仍能 0 闪烁瞬跳！
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: BOOL(0),
+    };
+    let sa_ptr = if is_current_process_elevated() {
+        if let Some(sid) = current_user_sid() {
+            let sddl = to_wide(&format!("D:(A;;GA;;;BA)(A;;GA;;;{})S:(ML;;NW;;;ME)", sid));
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .is_ok()
+                && !sd.0.is_null()
+            {
+                sa.lpSecurityDescriptor = sd.0;
+                Some(&sa as *const SECURITY_ATTRIBUTES)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let map_res = CreateFileMappingW(
         INVALID_HANDLE_VALUE,
-        None,
+        sa_ptr,
         PAGE_READWRITE,
         0,
         SHMEM_SIZE as u32,
         PCWSTR(wide_map.as_ptr()),
-    ) else {
+    );
+    if !sd.0.is_null() {
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+    }
+    let Ok(hmap) = map_res else {
         return false;
     };
 
@@ -2508,6 +2666,20 @@ fn launch_file_manager(fm: &FileManagerEntry, dir: &str, file_for_reveal: Option
         "\"{dir}\""
     };
 
+    let expanded_raw = {
+        let mut s = tmpl.replace("{dir}", dir);
+        if let Some(f) = file_for_reveal {
+            s = s.replace("{file}", f);
+        }
+        s
+    };
+    if is_current_process_elevated() {
+        let work_dir = Path::new(exe).parent().and_then(|p| p.to_str());
+        if unsafe { shell_execute_unelevated(None, exe, Some(&expanded_raw), work_dir) } {
+            return;
+        }
+    }
+
     let args = split_cmd_args(tmpl, dir, file_for_reveal);
     let mut cmd = Command::new(exe);
     if args.is_empty() {
@@ -2537,6 +2709,12 @@ pub fn open_target(target: &str, kind: &ShortcutKind, cfg: &AppConfig) {
                 && !raw_fm.eq_ignore_ascii_case("explorer")
                 && Path::new(raw_fm).exists()
             {
+                let quoted = format!("\"{}\"", trimmed.replace('"', ""));
+                if is_current_process_elevated()
+                    && unsafe { shell_execute_unelevated(None, raw_fm, Some(&quoted), None) }
+                {
+                    return;
+                }
                 let _ = Command::new(raw_fm).arg(trimmed).spawn();
                 return;
             }
@@ -2576,16 +2754,90 @@ pub fn open_parent_with_default_manager(target: &str, cfg: &AppConfig) {
 
 pub fn reveal_in_explorer(path: &str) {
     let safe_path = path.replace('"', "");
-    let _ = Command::new("explorer.exe")
-        .raw_arg(format!("/select,\"{}\"", safe_path))
-        .spawn();
+    let arg_str = format!("/select,\"{}\"", safe_path);
+    if is_current_process_elevated()
+        && unsafe { shell_execute_unelevated(None, "explorer.exe", Some(&arg_str), None) }
+    {
+        return;
+    }
+    let _ = Command::new("explorer.exe").raw_arg(arg_str).spawn();
+}
+
+/// 当 QuickJump 运行在管理员模式（High-IL）时，通过 Explorer Desktop COM (`IShellDispatch2::ShellExecute`)
+/// 以普通桌面用户权限（Medium-IL）启动目标文件/目录/程序，防止打开的软件无故继承管理员权限！
+unsafe fn shell_execute_unelevated(
+    verb: Option<&str>,
+    file: &str,
+    args: Option<&str>,
+    work_dir: Option<&str>,
+) -> bool {
+    let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    let ok = (|| -> Option<()> {
+        let shell_windows: IShellWindows =
+            CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).ok()?;
+        let loc = windows::Win32::System::Variant::VARIANT::from(CSIDL_DESKTOP as i32);
+        let empty = windows::Win32::System::Variant::VARIANT::default();
+        let mut desktop_hwnd: i32 = 0;
+        let disp = shell_windows
+            .FindWindowSW(
+                &loc,
+                &empty,
+                SWC_DESKTOP,
+                &mut desktop_hwnd,
+                SWFO_NEEDDISPATCH,
+            )
+            .ok()?;
+        let sp: IServiceProvider = disp.cast().ok()?;
+        let browser: IShellBrowser = sp.QueryService(&SID_STopLevelBrowser).ok()?;
+        let view = browser.QueryActiveShellView().ok()?;
+        let folder_view: IShellFolderViewDual = view.GetItemObject(SVGIO_BACKGROUND).ok()?;
+        let app_disp = folder_view.Application().ok()?;
+        let shell_disp: IShellDispatch2 = app_disp.cast().ok()?;
+
+        let bstr_file = BSTR::from(file);
+        let v_args = args
+            .map(windows::Win32::System::Variant::VARIANT::from)
+            .unwrap_or_default();
+        let v_dir = work_dir
+            .map(windows::Win32::System::Variant::VARIANT::from)
+            .unwrap_or_default();
+        let v_verb = verb
+            .map(windows::Win32::System::Variant::VARIANT::from)
+            .unwrap_or_default();
+        let v_show = windows::Win32::System::Variant::VARIANT::from(SW_SHOW.0);
+        shell_disp
+            .ShellExecute(&bstr_file, &v_args, &v_dir, &v_verb, &v_show)
+            .ok()?;
+        Some(())
+    })()
+    .is_some();
+    if com_hr.is_ok() {
+        CoUninitialize();
+    }
+    ok
 }
 
 /// 严格对齐 Windows 资源管理器双击行为：
-/// 1. 在 STA COM 上下文内调用 `ShellExecuteExW(..., SEE_MASK_NOASYNC)`，保证 UWP/Photos/DelegateExecute 正常激活；
-/// 2. `verb = None` 传 `NULL` 而非写死 `"open"`，自动走各扩展名注册的默认动词（如 PBrush 的 `edit`、WMP 的 `play`）；
-/// 3. 本地文件自动设置工作目录为父目录，无默认关联时自动回退系统原生 `openas`（选择打开方式）对话框。
+/// 1. 若当前进程处于管理员模式且未显式要求 `runas`，优先经 Explorer Desktop COM 降权为普通用户启动；
+/// 2. 否则在 STA COM 上下文内调用 `ShellExecuteExW(..., SEE_MASK_NOASYNC)`，保证 UWP/Photos/DelegateExecute 正常激活；
+/// 3. `verb = None` 传 `NULL` 自动走扩展名默认动词，无默认关联时回退系统原生 `openas` 对话框。
 fn shell_execute(verb: Option<&str>, file: &str, args: Option<&str>) -> bool {
+    let p = Path::new(file);
+    let dir_str = if p.is_file() {
+        p.parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| d.to_string_lossy().to_string())
+    } else {
+        None
+    };
+
+    if is_current_process_elevated()
+        && !verb.is_some_and(|v| v.eq_ignore_ascii_case("runas"))
+        && unsafe { shell_execute_unelevated(verb, file, args, dir_str.as_deref()) }
+    {
+        return true;
+    }
+
     let verb_w = verb.map(to_wide);
     let verb_ptr = verb_w
         .as_ref()
@@ -2595,15 +2847,7 @@ fn shell_execute(verb: Option<&str>, file: &str, args: Option<&str>) -> bool {
     let args_ptr = args_w
         .as_ref()
         .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
-
-    let p = Path::new(file);
-    let dir_w = if p.is_file() {
-        p.parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .map(|d| to_wide(&d.to_string_lossy()))
-    } else {
-        None
-    };
+    let dir_w = dir_str.as_deref().map(to_wide);
     let dir_ptr = dir_w
         .as_ref()
         .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
@@ -2672,6 +2916,32 @@ pub fn open_terminal_in_dir(dir: &str) {
     } else {
         dir.to_string()
     };
+    if is_current_process_elevated() {
+        let safe_dir = target_dir.replace('"', "");
+        let has_wt = std::env::var("LOCALAPPDATA")
+            .ok()
+            .map(|l| Path::new(&l).join(r"Microsoft\WindowsApps\wt.exe").exists())
+            .unwrap_or(false);
+        if has_wt
+            && unsafe {
+                shell_execute_unelevated(
+                    None,
+                    "wt.exe",
+                    Some(&format!("-d \"{}\"", safe_dir)),
+                    Some(&target_dir),
+                )
+            }
+        {
+            return;
+        }
+        let escaped = target_dir.replace('\'', "''");
+        let ps_args = format!("-NoExit -Command \"Set-Location -LiteralPath '{}'\"", escaped);
+        if unsafe {
+            shell_execute_unelevated(None, "powershell.exe", Some(&ps_args), Some(&target_dir))
+        } {
+            return;
+        }
+    }
     if Command::new("wt.exe").args(["-d", &target_dir]).spawn().is_ok() {
         return;
     }
@@ -2804,7 +3074,137 @@ pub fn copy_to_clipboard(text: &str) {
 const AUTOSTART_REG_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const AUTOSTART_VAL_NAME: &str = "QuickJump";
 
-pub fn is_autostart_enabled() -> bool {
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// 生成无 72 小时限流、支持电池启动、免 UAC 登录自启的 Windows Task Scheduler UTF-16 XML
+fn build_elevated_task_xml(user_sid: &str, exe_path: &str, work_dir: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <Description>QuickJump 管理员权限静默自启（支持在 Argus、任务管理器等高权限窗口上双击 Ctrl 呼出）</Description>\r\n\
+  </RegistrationInfo>\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+      <UserId>{sid}</UserId>\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      <UserId>{sid}</UserId>\r\n\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>HighestAvailable</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>false</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <IdleSettings>\r\n\
+      <StopOnIdleEnd>false</StopOnIdleEnd>\r\n\
+      <RestartOnIdle>false</RestartOnIdle>\r\n\
+    </IdleSettings>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>false</Hidden>\r\n\
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n\
+    <WakeToRun>false</WakeToRun>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>5</Priority>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{cmd}</Command>\r\n\
+      <WorkingDirectory>{dir}</WorkingDirectory>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n",
+        sid = xml_escape(user_sid),
+        cmd = xml_escape(exe_path),
+        dir = xml_escape(work_dir),
+    )
+}
+
+pub fn is_elevated_autostart_task_present() -> bool {
+    Command::new("schtasks.exe")
+        .args(["/Query", "/TN", ELEVATED_TASK_NAME])
+        .creation_flags(CREATE_NO_WINDOW_FLAG)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn install_elevated_autostart_task() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(sid) = current_user_sid() else {
+        return false;
+    };
+    let exe_str = exe.to_string_lossy().to_string();
+    let dir_str = exe
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let xml = build_elevated_task_xml(&sid, &exe_str, &dir_str);
+
+    // 写入 UTF-16LE + BOM 临时 XML 供 schtasks /Create /XML 使用，完成后立刻清理
+    let tmp_path = std::env::temp_dir().join(format!("qj_elev_{}.xml", std::process::id()));
+    let mut bytes = Vec::with_capacity(xml.len() * 2 + 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for u in xml.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    if std::fs::write(&tmp_path, &bytes).is_err() {
+        return false;
+    }
+    let ok = Command::new("schtasks.exe")
+        .args([
+            "/Create",
+            "/TN",
+            ELEVATED_TASK_NAME,
+            "/XML",
+            &tmp_path.to_string_lossy(),
+            "/F",
+        ])
+        .creation_flags(CREATE_NO_WINDOW_FLAG)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let _ = std::fs::remove_file(&tmp_path);
+    if ok {
+        // 移除普通权限 HKCU\Run 防止双启动竞态
+        let _ = set_hkcu_autostart(false);
+    }
+    ok
+}
+
+pub fn delete_elevated_autostart_task() -> bool {
+    Command::new("schtasks.exe")
+        .args(["/Delete", "/TN", ELEVATED_TASK_NAME, "/F"])
+        .creation_flags(CREATE_NO_WINDOW_FLAG)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn is_hkcu_autostart_enabled() -> bool {
     unsafe {
         let mut hkey = Default::default();
         if RegOpenKeyExW(
@@ -2832,7 +3232,7 @@ pub fn is_autostart_enabled() -> bool {
     }
 }
 
-pub fn set_autostart(enable: bool) -> bool {
+pub fn set_hkcu_autostart(enable: bool) -> bool {
     unsafe {
         let mut hkey = Default::default();
         if RegOpenKeyExW(
@@ -2866,6 +3266,59 @@ pub fn set_autostart(enable: bool) -> bool {
         };
         let _ = RegCloseKey(hkey);
         ok
+    }
+}
+
+pub fn is_autostart_enabled() -> bool {
+    if is_current_process_elevated() {
+        is_elevated_autostart_task_present() || is_hkcu_autostart_enabled()
+    } else {
+        is_hkcu_autostart_enabled() || is_elevated_autostart_task_present()
+    }
+}
+
+pub fn set_autostart(enable: bool) -> bool {
+    if is_current_process_elevated() {
+        if enable {
+            install_elevated_autostart_task()
+        } else {
+            let a = delete_elevated_autostart_task();
+            let b = set_hkcu_autostart(false);
+            a || b || !is_autostart_enabled()
+        }
+    } else {
+        set_hkcu_autostart(enable)
+    }
+}
+
+/// 触发一次 UAC 提权重启自身并接管当前实例（供设置页「管理员 · 关 -> 开」调用，需在后台线程执行）
+pub fn relaunch_elevated_enable(keep_autostart: bool) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe_str = exe.to_string_lossy().to_string();
+    let args = if keep_autostart {
+        "--elevated-enable --autostart=1 --open-settings"
+    } else {
+        "--elevated-enable --autostart=0 --open-settings"
+    };
+    shell_execute(Some("runas"), &exe_str, Some(args))
+}
+
+/// 通过 Explorer Desktop COM 零 UAC 降权重启为普通用户模式（供设置页「管理员 · 开 -> 关」调用）
+pub fn relaunch_unelevated_for_takeover() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe_str = exe.to_string_lossy().to_string();
+    let dir_str = exe.parent().map(|p| p.to_string_lossy().to_string());
+    unsafe {
+        shell_execute_unelevated(
+            None,
+            &exe_str,
+            Some("--wait-takeover --open-settings"),
+            dir_str.as_deref(),
+        )
     }
 }
 
@@ -2906,9 +3359,121 @@ pub fn list_fixed_ntfs_drives() -> Vec<String> {
     out
 }
 
+/// 基于官方 Windows Shell 接口为本地文件/目录构建原生 `IDataObject`
+/// （内含 CF_HDROP、Shell IDList Array 与原生缩略图拖拽预览，兼容微信/浏览器/资源管理器/Arke/邮件等所有投递目标）
+unsafe fn build_shell_data_object(path: &str) -> Option<IDataObject> {
+    let wide = to_wide(path);
+    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+    SHParseDisplayName(PCWSTR(wide.as_ptr()), None::<&IBindCtx>, &mut pidl, 0, None).ok()?;
+    if pidl.is_null() {
+        return None;
+    }
+    let mut child_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+    let res = SHBindToParent::<IShellFolder>(pidl as *const ITEMIDLIST, Some(&mut child_pidl))
+        .ok()
+        .and_then(|parent| {
+            if child_pidl.is_null() {
+                return None;
+            }
+            let apidl = [child_pidl as *const ITEMIDLIST];
+            parent
+                .GetUIObjectOf::<IDataObject>(HWND::default(), &apidl, None)
+                .ok()
+        });
+    CoTaskMemFree(Some(pidl as *const _));
+    res
+}
+
+pub fn is_left_mouse_button_down() -> bool {
+    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+/// 在 GPUI 主线程微任务中执行原生 Windows Shell `SHDoDragDrop`：
+/// - 必须与收到 `WM_LBUTTONDOWN` 同一线程（本线程已由 GPUI `OleInitialize` 且同步 `GetKeyState(VK_LBUTTON)` 为按下态）
+/// - 拖放前将主窗体移出可见屏幕 `(-32000, -32000)` 而不先 `SW_HIDE`，既 0ms 露出身后的微信/浏览器/桌面，又保住前台鼠标捕获权
+/// - 仅授权 `COPY | LINK`（禁止 `MOVE` 防误移原文件），拖放结束立刻隐藏主窗体
+pub fn run_native_file_drag_on_ui_thread(path: &str, launcher_hwnd: isize) -> bool {
+    if !Path::new(path).exists() {
+        hide_hwnd(launcher_hwnd);
+        return false;
+    }
+    if DRAG_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+
+    let dropped = unsafe {
+        if !is_left_mouse_button_down() {
+            false
+        } else if let Some(data_obj) = build_shell_data_object(path) {
+            let _ = ReleaseCapture();
+            if launcher_hwnd != 0 {
+                let _ = SetWindowPos(
+                    HWND(launcher_hwnd as *mut _),
+                    None,
+                    -32000,
+                    -32000,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            matches!(
+                SHDoDragDrop(
+                    None,
+                    &data_obj,
+                    None::<&IDropSource>,
+                    DROPEFFECT_COPY | DROPEFFECT_LINK,
+                ),
+                Ok(effect) if effect.0 != 0
+            )
+        } else {
+            false
+        }
+    };
+
+    hide_hwnd(launcher_hwnd);
+    DRAG_IN_FLIGHT.store(false, Ordering::SeqCst);
+    dropped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, CF_HDROP};
+
+    #[test]
+    fn test_build_shell_data_object_real_file_and_dir() {
+        let cargo_toml = format!("{}\\Cargo.toml", env!("CARGO_MANIFEST_DIR"));
+        let manifest_dir = env!("CARGO_MANIFEST_DIR").to_string();
+        assert!(Path::new(&cargo_toml).exists());
+        assert!(Path::new(&manifest_dir).is_dir());
+
+        let (file_hdrop, dir_hdrop) = std::thread::spawn(move || unsafe {
+            let _ = OleInitialize(None);
+            let fmt = FORMATETC {
+                cfFormat: CF_HDROP.0,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            };
+            let f_ok = build_shell_data_object(&cargo_toml)
+                .is_some_and(|obj| obj.QueryGetData(&fmt).is_ok());
+            let d_ok = build_shell_data_object(&manifest_dir)
+                .is_some_and(|obj| obj.QueryGetData(&fmt).is_ok());
+            OleUninitialize();
+            (f_ok, d_ok)
+        })
+        .join()
+        .unwrap();
+
+        assert!(file_hdrop, "真实文件 IDataObject 应包含 CF_HDROP");
+        assert!(dir_hdrop, "真实目录 IDataObject 应包含 CF_HDROP");
+    }
 
     #[test]
     fn test_extract_candidate_paths_for_third_party_file_managers() {
@@ -2952,6 +3517,23 @@ mod tests {
             ),
             vec![r"/select=D:\Tools\readme.md"]
         );
+    }
+
+    #[test]
+    fn test_elevated_task_xml_and_user_sid() {
+        let sid = current_user_sid().expect("should read current user SID");
+        assert!(sid.starts_with("S-1-"), "unexpected SID: {}", sid);
+        let xml = build_elevated_task_xml(
+            &sid,
+            r"C:\Program Files\QuickJump\quick-jump.exe",
+            r"C:\Program Files\QuickJump",
+        );
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml.contains(&format!("<UserId>{}</UserId>", sid)));
+        assert!(xml.contains(r"<Command>C:\Program Files\QuickJump\quick-jump.exe</Command>"));
     }
 
     #[test]

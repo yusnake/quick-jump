@@ -1,4 +1,7 @@
-use crate::config::{AppConfig, FileManagerEntry, RecentStore, Shortcut, ShortcutKind, ThemeMode};
+use crate::config::{
+    AppConfig, FileManagerEntry, FrecencyStore, RecentStore, Shortcut, ShortcutKind, ThemeMode,
+    UiMetrics, WindowSizeTier,
+};
 use crate::icons;
 use crate::index::{FileIndex, IndexBackend, ResultSource, SearchResult};
 use crate::ui::extract_hwnd;
@@ -7,8 +10,9 @@ use crate::ui::theme::ThemePalette;
 use crate::win32_bridge::{self, AppEvent};
 use flume::Sender;
 use gpui::{
-    actions, div, img, point, prelude::*, px, App, Entity, FocusHandle, Focusable, MouseButton,
-    ObjectFit, ScrollHandle, SharedString, Subscription, Window,
+    actions, div, img, point, prelude::*, px, App, Entity, FocusHandle, Focusable, FontWeight,
+    HighlightStyle, MouseButton, ObjectFit, Pixels, Point, ScrollHandle, SharedString, StyledText,
+    Subscription, Window,
 };
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -69,9 +73,6 @@ struct ActionMenuItem {
     kind: MenuActionKind,
 }
 
-pub const LAUNCHER_WIDTH: f32 = 660.0;
-pub const LAUNCHER_HEIGHT: f32 = 500.0;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
     Search,
@@ -100,14 +101,18 @@ pub struct LauncherView {
     new_root_input: Entity<TextInput>,
     ntfs_drives: Vec<String>,
     autostart_enabled: bool,
+    is_elevated: bool,
     config: Arc<RwLock<AppConfig>>,
     config_mtime: Option<SystemTime>,
     recent: Arc<RwLock<RecentStore>>,
+    frecency: Arc<RwLock<FrecencyStore>>,
     index: FileIndex,
     event_tx: Sender<AppEvent>,
     results: Vec<SearchResult>,
     selected: usize,
     results_scroll: ScrollHandle,
+    /// 按住结果行并拖动 >= 6px 时触发原生 Windows Shell 拖放的候选状态：(行索引, 按下坐标, 可拖拽本地路径)
+    drag_candidate: Option<(usize, Point<Pixels>, String)>,
     /// Listary 风格向右箭头（→）弹出的选中行动作菜单状态
     action_menu_open: bool,
     action_selected: usize,
@@ -116,6 +121,7 @@ pub struct LauncherView {
     toast_msg: Option<String>,
     toast_gen: u64,
     toast_is_scanning: bool,
+    trim_gen: u64,
 }
 
 impl LauncherView {
@@ -123,6 +129,7 @@ impl LauncherView {
         config: Arc<RwLock<AppConfig>>,
         config_mtime: Option<SystemTime>,
         recent: Arc<RwLock<RecentStore>>,
+        frecency: Arc<RwLock<FrecencyStore>>,
         index: FileIndex,
         event_tx: Sender<AppEvent>,
         window: &mut Window,
@@ -132,17 +139,22 @@ impl LauncherView {
         win32_bridge::register_launcher_hwnd(hwnd);
         win32_bridge::configure_gpui_hwnd(hwnd, false);
 
-        let palette = ThemePalette::resolve(
-            config
-                .read()
-                .map(|c| c.theme)
-                .unwrap_or(ThemeMode::System),
-        );
+        let (palette, metrics) = config
+            .read()
+            .map(|c| (ThemePalette::resolve(c.theme), c.window_size.metrics()))
+            .unwrap_or_else(|_| {
+                (
+                    ThemePalette::resolve(ThemeMode::System),
+                    WindowSizeTier::default().metrics(),
+                )
+            });
         win32_bridge::set_hwnd_dark_mode(hwnd, palette.is_dark);
         win32_bridge::init_hide_hwnd(hwnd);
 
         let input = cx.new(|cx| {
-            let mut ti = TextInput::new("搜索文件、目录或拼音…", cx).with_font_size(15.0);
+            let mut ti =
+                TextInput::new("搜索文件、目录或拼音…（支持 *.pdf / dir: / 路径\\）", cx)
+                    .with_font_size(metrics.input_font);
             ti.set_colors(palette.text_primary, palette.placeholder, palette.selection_bg, cx);
             ti
         });
@@ -157,32 +169,37 @@ impl LauncherView {
         });
 
         let new_name_input = cx.new(|cx| {
-            let mut ti = TextInput::new("名称", cx).with_font_size(12.5);
+            let mut ti = TextInput::new("名称", cx).with_font_size(metrics.settings_input_font);
             ti.set_colors(palette.text_primary, palette.placeholder, palette.selection_bg, cx);
             ti
         });
         let new_target_input = cx.new(|cx| {
-            let mut ti = TextInput::new("文件夹路径、软件或网址", cx).with_font_size(12.5);
+            let mut ti = TextInput::new("文件夹路径、软件或网址", cx)
+                .with_font_size(metrics.settings_input_font);
             ti.set_colors(palette.text_primary, palette.placeholder, palette.selection_bg, cx);
             ti
         });
         let new_fm_name_input = cx.new(|cx| {
-            let mut ti = TextInput::new("名称(可留空)", cx).with_font_size(12.5);
+            let mut ti =
+                TextInput::new("名称(可留空)", cx).with_font_size(metrics.settings_input_font);
             ti.set_colors(palette.text_primary, palette.placeholder, palette.selection_bg, cx);
             ti
         });
         let new_fm_exe_input = cx.new(|cx| {
-            let mut ti = TextInput::new("文件管理器 .exe 路径", cx).with_font_size(12.5);
+            let mut ti = TextInput::new("文件管理器 .exe 路径", cx)
+                .with_font_size(metrics.settings_input_font);
             ti.set_colors(palette.text_primary, palette.placeholder, palette.selection_bg, cx);
             ti
         });
         let new_root_input = cx.new(|cx| {
-            let mut ti = TextInput::new("输入目录或盘符（如 C:\\），或点「浏览」", cx).with_font_size(12.5);
+            let mut ti = TextInput::new("输入目录或盘符（如 C:\\），或点「浏览」", cx)
+                .with_font_size(metrics.settings_input_font);
             ti.set_colors(palette.text_primary, palette.placeholder, palette.selection_bg, cx);
             ti
         });
         let ntfs_drives = win32_bridge::list_fixed_ntfs_drives();
         let autostart_enabled = win32_bridge::is_autostart_enabled();
+        let is_elevated = win32_bridge::is_current_process_elevated();
 
         let focus_handle = cx.focus_handle();
         let mut this = Self {
@@ -200,14 +217,17 @@ impl LauncherView {
             new_root_input,
             ntfs_drives,
             autostart_enabled,
+            is_elevated,
             config,
             config_mtime,
             recent,
+            frecency,
             index,
             event_tx,
             results: Vec::new(),
             selected: 0,
             results_scroll: ScrollHandle::new(),
+            drag_candidate: None,
             action_menu_open: false,
             action_selected: 0,
             action_items: Vec::new(),
@@ -215,9 +235,26 @@ impl LauncherView {
             toast_msg: None,
             toast_gen: 0,
             toast_is_scanning: false,
+            trim_gen: 0,
         };
         this.refresh_results("");
+        this.schedule_idle_trim(cx);
         this
+    }
+
+    fn current_size_tier(&self) -> WindowSizeTier {
+        self.config
+            .read()
+            .map(|c| c.window_size)
+            .unwrap_or_default()
+    }
+
+    fn current_metrics(&self) -> UiMetrics {
+        self.current_size_tier().metrics()
+    }
+
+    fn launcher_logical_size(&self) -> (f32, f32) {
+        self.current_size_tier().launcher_size()
     }
 
     fn current_palette(&self) -> ThemePalette {
@@ -231,9 +268,13 @@ impl LauncherView {
 
     fn sync_theme_to_inputs_and_dwm(&self, cx: &mut Context<Self>) {
         let p = self.current_palette();
+        let m = self.current_metrics();
         win32_bridge::set_hwnd_dark_mode(self.hwnd, p.is_dark);
+        self.input.update(cx, |ti, cx| {
+            ti.set_colors(p.text_primary, p.placeholder, p.selection_bg, cx);
+            ti.set_font_size(m.input_font, cx);
+        });
         for entity in [
-            &self.input,
             &self.new_name_input,
             &self.new_target_input,
             &self.new_fm_name_input,
@@ -242,6 +283,7 @@ impl LauncherView {
         ] {
             entity.update(cx, |ti, cx| {
                 ti.set_colors(p.text_primary, p.placeholder, p.selection_bg, cx);
+                ti.set_font_size(m.settings_input_font, cx);
             });
         }
     }
@@ -314,11 +356,35 @@ impl LauncherView {
         }
     }
 
+    /// 弹窗隐藏并静置 8 秒后把冷内存页归还给操作系统（再次双击 Ctrl 软缺页 <1ms 恢复，静置内存大幅降低）
+    fn schedule_idle_trim(&mut self, cx: &mut Context<Self>) {
+        self.trim_gen = self.trim_gen.wrapping_add(1);
+        let gen = self.trim_gen;
+        let hwnd = self.hwnd;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(8))
+                .await;
+            let still_idle = this
+                .read_with(cx, |v, _| v.trim_gen == gen)
+                .unwrap_or(false);
+            if still_idle
+                && !win32_bridge::is_hwnd_visible(hwnd)
+                && win32_bridge::active_dialog_hwnd() == 0
+            {
+                crate::index::trim_working_set();
+            }
+        })
+        .detach();
+    }
+
     /// 极速弹出路径：main.rs 在进入 update 前已同步 ShowWindow（0 重入、0 异步跳拍），这里直接聚焦输入框并做最小刷新
     pub fn show_popup_already_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trim_gen = self.trim_gen.wrapping_add(1);
         self.mode = ViewMode::Search;
         self.action_menu_open = false;
         self.action_items.clear();
+        self.drag_candidate = None;
         self.toast_msg = None;
         self.toast_is_scanning = false;
 
@@ -335,17 +401,30 @@ impl LauncherView {
     }
 
     pub fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings_with_toast(None, window, cx);
+    }
+
+    pub fn show_settings_with_toast(
+        &mut self,
+        toast: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.reload_config_if_modified(cx);
+        self.trim_gen = self.trim_gen.wrapping_add(1);
         self.autostart_enabled = win32_bridge::is_autostart_enabled();
+        self.is_elevated = win32_bridge::is_current_process_elevated();
         self.mode = ViewMode::Settings;
         self.action_menu_open = false;
         self.action_items.clear();
-        self.toast_msg = None;
+        self.drag_candidate = None;
+        self.toast_msg = toast;
         self.toast_is_scanning = false;
 
         let scale = window.scale_factor();
-        let w_phys = (LAUNCHER_WIDTH * scale).round() as i32;
-        let h_phys = (LAUNCHER_HEIGHT * scale).round() as i32;
+        let (lw, lh) = self.launcher_logical_size();
+        let w_phys = (lw * scale).round() as i32;
+        let h_phys = (lh * scale).round() as i32;
         let hwnd = self.hwnd;
         cx.spawn(async move |this, cx| {
             win32_bridge::show_launcher_on_active_monitor(hwnd, w_phys, h_phys);
@@ -356,17 +435,40 @@ impl LauncherView {
         cx.notify();
     }
 
-    pub fn hide_popup(&mut self, cx: &mut Context<Self>) {
-        // 先 0ms 隐藏窗口，再趁窗口在后台不可见时清空输入并预热空态默认列表，保证下次双击 Ctrl Frame-0 瞬开！
-        win32_bridge::hide_hwnd(self.hwnd);
+    fn reset_search_state(&mut self, cx: &mut Context<Self>) {
         self.mode = ViewMode::Search;
         self.action_menu_open = false;
         self.action_items.clear();
+        self.drag_candidate = None;
         self.toast_msg = None;
         self.toast_is_scanning = false;
         self.input.update(cx, |inp, cx| inp.clear_silent(cx));
         self.refresh_results("");
         cx.notify();
+    }
+
+    pub fn hide_popup(&mut self, cx: &mut Context<Self>) {
+        // 先 0ms 隐藏窗口，再趁窗口在后台不可见时清空输入并预热空态默认列表，保证下次双击 Ctrl Frame-0 瞬开！
+        win32_bridge::hide_hwnd(self.hwnd);
+        self.reset_search_state(cx);
+        self.schedule_idle_trim(cx);
+    }
+
+    fn begin_native_drag(&mut self, drag_path: String, cx: &mut Context<Self>) {
+        let query_text = self.input.read(cx).text().to_string();
+        let hwnd = self.hwnd;
+        let frec_arc = Arc::clone(&self.frecency);
+        self.reset_search_state(cx);
+
+        // 放到 cx.spawn 主线程微任务中执行：既已释放全部 GPUI RefCell 借用，又与 WM_LBUTTONDOWN 同一线程！
+        cx.spawn(async move |_, _| {
+            if win32_bridge::run_native_file_drag_on_ui_thread(&drag_path, hwnd) {
+                if let Ok(mut frec) = frec_arc.write() {
+                    frec.record(&query_text, &drag_path);
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn refresh_results(&mut self, query: &str) {
@@ -376,13 +478,17 @@ impl LauncherView {
             .map(|c| c.clone())
             .unwrap_or_else(|_| AppConfig::generate_default());
         let rec = self.recent.read().map(|r| r.clone()).unwrap_or_default();
-        self.results = self.index.search(query, &cfg, &rec, false, 30);
+        let frec_guard = self.frecency.read().ok();
+        self.results = self
+            .index
+            .search_with_frecency(query, &cfg, &rec, frec_guard.as_deref(), false, 50);
         self.selected = 0;
         self.results_scroll.set_offset(point(px(0.), px(0.)));
     }
 
     fn execute_target(&mut self, target: &str, kind: &ShortcutKind, reveal: bool, cx: &mut Context<Self>) {
-        // 先瞬隐弹窗 (<1ms)，再在后台线程执行打开与写历史，杜绝 UI 卡顿感！
+        // 先捕获当前输入词（用于 Frecency 习惯学习），再瞬隐弹窗 (<1ms)！
+        let query_text = self.input.read(cx).text().to_string();
         self.hide_popup(cx);
 
         let target_owned = target.to_string();
@@ -393,6 +499,7 @@ impl LauncherView {
             .map(|c| c.clone())
             .unwrap_or_else(|_| AppConfig::generate_default());
         let rec_arc = Arc::clone(&self.recent);
+        let frec_arc = Arc::clone(&self.frecency);
 
         std::thread::spawn(move || {
             if reveal {
@@ -404,6 +511,9 @@ impl LauncherView {
                         rec.record(&target_owned);
                     }
                 }
+            }
+            if let Ok(mut frec) = frec_arc.write() {
+                frec.record(&query_text, &target_owned);
             }
         });
     }
@@ -425,6 +535,29 @@ impl LauncherView {
             ThemeMode::System => "已切换跟随系统".into(),
         });
         self.save_and_broadcast_config(cx);
+    }
+
+    fn set_window_size(&mut self, tier: WindowSizeTier, window: &Window, cx: &mut Context<Self>) {
+        if let Ok(mut cfg) = self.config.write() {
+            cfg.window_size = tier;
+        }
+        let (lw, lh) = tier.launcher_size();
+        let scale = window.scale_factor();
+        let w_phys = (lw * scale).round() as i32;
+        let h_phys = (lh * scale).round() as i32;
+        let hwnd = self.hwnd;
+        self.toast_msg = Some(format!(
+            "窗口尺寸：{}（{} × {}）",
+            tier.label(),
+            lw as i32,
+            lh as i32
+        ));
+        self.save_and_broadcast_config(cx);
+        cx.spawn(async move |this, cx| {
+            win32_bridge::show_launcher_on_active_monitor(hwnd, w_phys, h_phys);
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     fn set_file_manager(&mut self, fm_id: &str, display_name: &str, cx: &mut Context<Self>) {
@@ -543,8 +676,9 @@ impl LauncherView {
 
     fn pick_exe_for_fm_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let scale = window.scale_factor();
-        let w_phys = (LAUNCHER_WIDTH * scale).round() as i32;
-        let h_phys = (LAUNCHER_HEIGHT * scale).round() as i32;
+        let (lw, lh) = self.launcher_logical_size();
+        let w_phys = (lw * scale).round() as i32;
+        let h_phys = (lh * scale).round() as i32;
         let hwnd = self.hwnd;
 
         win32_bridge::hide_hwnd(hwnd);
@@ -623,12 +757,78 @@ impl LauncherView {
         if ok {
             self.autostart_enabled = !cur;
             self.toast_msg = Some(if !cur {
-                "开机自启已开启".into()
+                if self.is_elevated {
+                    "管理员免 UAC 开机自启已开启".into()
+                } else {
+                    "开机自启已开启".into()
+                }
             } else {
                 "开机自启已关闭".into()
             });
         }
         cx.notify();
+    }
+
+    /// 一键切换「管理员模式」（兼容 Argus / 任务管理器等高权限窗口双击 Ctrl 呼出与对话框吸合）：
+    /// - 关 -> 开：触发 1 次 UAC 提权接管并迁移开机自启为无 UAC 计划任务，打开普通软件自动经 Explorer 降权
+    /// - 开 -> 关：0 UAC 删除计划任务、按需还原普通自启，并经 Explorer COM 无缝切回普通权限运行
+    fn toggle_admin_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hwnd = self.hwnd;
+        let keep_autostart = win32_bridge::is_autostart_enabled();
+
+        if self.is_elevated {
+            let _ = win32_bridge::delete_elevated_autostart_task();
+            if keep_autostart {
+                let _ = win32_bridge::set_hkcu_autostart(true);
+            }
+            if win32_bridge::relaunch_unelevated_for_takeover() {
+                win32_bridge::hide_hwnd(hwnd);
+                self.index.flush_snapshot_if_dirty();
+                win32_bridge::release_single_instance_mutex();
+                let _ = self.event_tx.send(AppEvent::Quit);
+            } else {
+                // 若 Explorer 桌面壳不可用导致降权重启失败，恢复原状并提示
+                if keep_autostart {
+                    let _ = win32_bridge::install_elevated_autostart_task();
+                }
+                self.toast_msg = Some("切回普通模式失败，请手动重启 QuickJump".into());
+                cx.notify();
+            }
+            return;
+        }
+
+        // 先隐去置顶设置窗避免遮挡 UAC 对话框，在后台线程发起提权重启
+        let scale = window.scale_factor();
+        let (lw, lh) = self.launcher_logical_size();
+        let w_phys = (lw * scale).round() as i32;
+        let h_phys = (lh * scale).round() as i32;
+        win32_bridge::hide_hwnd(hwnd);
+
+        let (tx, rx) = flume::bounded::<bool>(1);
+        std::thread::spawn(move || {
+            let ok = win32_bridge::relaunch_elevated_enable(keep_autostart);
+            let _ = tx.send(ok);
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let accepted = rx.recv_async().await.unwrap_or(false);
+            if accepted {
+                let _ = this.update(cx, |view, _| {
+                    view.index.flush_snapshot_if_dirty();
+                    win32_bridge::release_single_instance_mutex();
+                    let _ = view.event_tx.send(AppEvent::Quit);
+                });
+            } else {
+                win32_bridge::show_launcher_on_active_monitor(hwnd, w_phys, h_phys);
+                let _ = this.update_in(cx, |view, window, cx| {
+                    view.mode = ViewMode::Settings;
+                    view.toast_msg = Some("已取消管理员提权".into());
+                    window.focus(&view.focus_handle, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn add_shortcut_from_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -681,8 +881,9 @@ impl LauncherView {
 
     fn pick_folder_for_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let scale = window.scale_factor();
-        let w_phys = (LAUNCHER_WIDTH * scale).round() as i32;
-        let h_phys = (LAUNCHER_HEIGHT * scale).round() as i32;
+        let (lw, lh) = self.launcher_logical_size();
+        let w_phys = (lw * scale).round() as i32;
+        let h_phys = (lh * scale).round() as i32;
         let hwnd = self.hwnd;
 
         // 先隐藏置顶的设置窗，避免遮挡「选择文件夹」弹窗；
@@ -850,8 +1051,9 @@ impl LauncherView {
 
     fn pick_folder_for_index_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let scale = window.scale_factor();
-        let w_phys = (LAUNCHER_WIDTH * scale).round() as i32;
-        let h_phys = (LAUNCHER_HEIGHT * scale).round() as i32;
+        let (lw, lh) = self.launcher_logical_size();
+        let w_phys = (lw * scale).round() as i32;
+        let h_phys = (lh * scale).round() as i32;
         let hwnd = self.hwnd;
 
         win32_bridge::hide_hwnd(hwnd);
@@ -1329,6 +1531,13 @@ impl LauncherView {
     }
 
     fn render_search_body(&mut self, p: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let m = self.current_metrics();
+        let current_query = self.input.read(cx).text().to_string();
+        let hl_style = HighlightStyle {
+            color: Some(p.accent.into()),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
         // 可鼠标滚轮与键盘方向键自动跟随滚动的主结果列表（flex_1 + min_w_0，右侧滑出动作菜单时自动让出空间绝不挤出边界）
         let mut list_scroll = div()
             .id("search-results-scroll")
@@ -1351,7 +1560,7 @@ impl LauncherView {
                     .h(px(180.))
                     .items_center()
                     .justify_center()
-                    .text_size(px(13.))
+                    .text_size(px(m.name_font))
                     .text_color(p.text_muted)
                     .child("无匹配结果"),
             );
@@ -1395,6 +1604,13 @@ impl LauncherView {
                 };
 
                 let row_icon = icons::get_icon(&item.target, &item.kind);
+                let drag_path = if item.source != ResultSource::SystemTool
+                    && matches!(item.kind, ShortcutKind::Folder | ShortcutKind::App)
+                {
+                    item.target.clone()
+                } else {
+                    String::new()
+                };
 
                 let row = div()
                     .id(("res-row", idx))
@@ -1403,7 +1619,7 @@ impl LauncherView {
                     .flex_shrink_0()
                     .items_center()
                     .justify_between()
-                    .h(px(42.))
+                    .h(px(m.row_h))
                     .pr(px(12.))
                     .pl(px(0.))
                     .rounded(px(6.))
@@ -1422,20 +1638,33 @@ impl LauncherView {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                             if this.action_menu_open {
                                 this.selected = idx;
+                                this.drag_candidate = None;
                                 this.close_action_menu(window, cx);
                                 return;
                             }
                             this.selected = idx;
-                            this.execute_index(idx, false, cx);
+                            this.drag_candidate = Some((idx, ev.position, drag_path.clone()));
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some((down_idx, _, _)) = this.drag_candidate.take() {
+                                if down_idx == idx {
+                                    this.execute_index(idx, false, cx);
+                                }
+                            }
                         }),
                     )
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, _, window, cx| {
                             this.selected = idx;
+                            this.drag_candidate = None;
                             this.open_action_menu_for_selected(window, cx);
                         }),
                     )
@@ -1443,7 +1672,7 @@ impl LauncherView {
                     .child(
                         div()
                             .w(px(3.))
-                            .h(px(20.))
+                            .h(px(m.row_bar_h))
                             .rounded(px(2.))
                             .ml(px(4.))
                             .mr(px(8.))
@@ -1453,49 +1682,66 @@ impl LauncherView {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .w(px(16.))
+                            .w(px(m.idx_w))
                             .mr(px(6.))
-                            .text_size(px(11.5))
+                            .text_size(px(m.idx_font))
                             .text_color(if is_selected { p.accent } else { p.text_muted })
                             .child(SharedString::from(index_label)),
                     )
-                    // 原生 ICO 图标（24x24 完美适配 42px 行高）
+                    // 原生 ICO 图标（随窗口档位等比缩放适配行高）
                     .children(row_icon.map(|ico| {
                         div()
                             .flex()
                             .flex_shrink_0()
                             .items_center()
                             .justify_center()
-                            .w(px(24.))
-                            .h(px(24.))
+                            .w(px(m.icon_sz))
+                            .h(px(m.icon_sz))
                             .mr(px(9.))
-                            .child(img(ico).w(px(24.)).h(px(24.)).object_fit(ObjectFit::Contain))
+                            .child(
+                                img(ico)
+                                    .w(px(m.icon_sz))
+                                    .h(px(m.icon_sz))
+                                    .object_fit(ObjectFit::Contain),
+                            )
                     }))
-                    // 名称 + 路径（精调紧凑行距）
-                    .child(
+                    // 名称（命中字符主题色加粗高亮）+ 路径（随窗口档位同步缩放字号与行高）
+                    .child({
+                        let hl_ranges =
+                            crate::index::compute_match_highlights(&item.name, &current_query);
+                        let name_el = if hl_ranges.is_empty() {
+                            div()
+                                .text_size(px(m.name_font))
+                                .line_height(px(m.name_lh))
+                                .text_color(p.text_primary)
+                                .truncate()
+                                .child(SharedString::from(item.name.clone()))
+                        } else {
+                            let runs = hl_ranges.into_iter().map(|r| (r, hl_style));
+                            div()
+                                .text_size(px(m.name_font))
+                                .line_height(px(m.name_lh))
+                                .text_color(p.text_primary)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(StyledText::new(item.name.clone()).with_highlights(runs))
+                        };
                         div()
                             .flex()
                             .flex_col()
                             .flex_1()
                             .overflow_hidden()
                             .gap(px(1.))
+                            .child(name_el)
                             .child(
                                 div()
-                                    .text_size(px(13.5))
-                                    .line_height(px(18.))
-                                    .text_color(p.text_primary)
-                                    .truncate()
-                                    .child(SharedString::from(item.name.clone())),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .line_height(px(15.))
+                                    .text_size(px(m.path_font))
+                                    .line_height(px(m.path_lh))
                                     .text_color(p.text_muted)
                                     .truncate()
                                     .child(SharedString::from(item.target.clone())),
-                            ),
-                    )
+                            )
+                    })
                     // 右侧直接显示当前行快捷键 + 类型字（清晰直观，去 AI 味）
                     .child(
                         div()
@@ -1511,8 +1757,8 @@ impl LauncherView {
                                     .py(px(1.5))
                                     .rounded(px(4.))
                                     .bg(if is_selected { p.btn_bg } else { p.surface_subtle })
-                                    .text_size(px(10.5))
-                                    .line_height(px(14.))
+                                    .text_size(px(m.badge_font))
+                                    .line_height(px(m.badge_lh))
                                     .text_color(if is_selected {
                                         p.accent
                                     } else {
@@ -1522,7 +1768,7 @@ impl LauncherView {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(m.tag_font))
                                     .text_color(if is_selected {
                                         p.text_secondary
                                     } else {
@@ -1562,7 +1808,7 @@ impl LauncherView {
         if shortcuts_snapshot.is_empty() {
             quick_strip = quick_strip.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(m.tag_font))
                     .text_color(p.text_muted)
                     .child("暂无自定义快捷方式，点右侧 + 添加（或在设置中点「底栏」固定）"),
             );
@@ -1583,8 +1829,8 @@ impl LauncherView {
                         .py(px(3.5))
                         .rounded(px(5.))
                         .bg(p.btn_bg)
-                        .text_size(px(12.))
-                        .line_height(px(16.))
+                        .text_size(px(m.chip_font))
+                        .line_height(px(m.chip_lh))
                         .text_color(p.text_primary)
                         .hover(move |s| s.bg(p.btn_hover).cursor_pointer())
                         .on_mouse_down(
@@ -1595,14 +1841,14 @@ impl LauncherView {
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(m.badge_font))
                                 .text_color(p.accent)
                                 .child(SharedString::from(num_str)),
                         )
                         .children(chip_icon.map(|ico| {
                             img(ico)
-                                .w(px(15.))
-                                .h(px(15.))
+                                .w(px(m.chip_icon_sz))
+                                .h(px(m.chip_icon_sz))
                                 .flex_shrink_0()
                                 .object_fit(ObjectFit::Contain)
                         }))
@@ -1650,7 +1896,7 @@ impl LauncherView {
                         .flex_shrink_0()
                         .items_center()
                         .justify_between()
-                        .h(px(32.))
+                        .h(px(m.menu_row_h))
                         .pr(px(8.))
                         .rounded(px(5.))
                         .bg(if is_asel {
@@ -1683,7 +1929,7 @@ impl LauncherView {
                                 .child(
                                     div()
                                         .w(px(3.))
-                                        .h(px(16.))
+                                        .h(px((m.menu_row_h * 0.5).round()))
                                         .rounded(px(2.))
                                         .ml(px(3.))
                                         .mr(px(6.))
@@ -1692,16 +1938,16 @@ impl LauncherView {
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .w(px(14.))
+                                        .w(px(16.))
                                         .mr(px(5.))
-                                        .text_size(px(11.))
+                                        .text_size(px(m.badge_font))
                                         .text_color(if is_asel { p.accent } else { p.text_muted })
                                         .child(SharedString::from(num_txt)),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(12.5))
-                                        .line_height(px(16.))
+                                        .text_size(px(m.menu_font))
+                                        .line_height(px(m.menu_lh))
                                         .text_color(p.text_primary)
                                         .truncate()
                                         .child(SharedString::from(act.label.clone())),
@@ -1711,7 +1957,7 @@ impl LauncherView {
                             div()
                                 .flex_shrink_0()
                                 .ml(px(6.))
-                                .text_size(px(10.))
+                                .text_size(px(m.menu_hint_font))
                                 .text_color(if is_asel { p.accent } else { p.text_muted })
                                 .child(SharedString::from(h))
                         })),
@@ -1724,7 +1970,7 @@ impl LauncherView {
                 .flex_shrink_0()
                 .items_center()
                 .justify_between()
-                .h(px(34.))
+                .h(px(m.menu_header_h))
                 .px(px(10.))
                 .border_b_1()
                 .border_color(p.divider)
@@ -1740,15 +1986,15 @@ impl LauncherView {
                         .children(sel_item_opt.as_ref().and_then(|it| {
                             icons::get_icon(&it.target, &it.kind).map(|ico| {
                                 img(ico)
-                                    .w(px(15.))
-                                    .h(px(15.))
+                                    .w(px(m.chip_icon_sz))
+                                    .h(px(m.chip_icon_sz))
                                     .flex_shrink_0()
                                     .object_fit(ObjectFit::Contain)
                             })
                         }))
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(px(m.chip_font))
                                 .text_color(p.text_primary)
                                 .truncate()
                                 .child(SharedString::from(
@@ -1767,7 +2013,7 @@ impl LauncherView {
                         .px(px(5.))
                         .py(px(2.))
                         .rounded(px(4.))
-                        .text_size(px(10.5))
+                        .text_size(px(m.badge_font))
                         .text_color(p.text_muted)
                         .hover(move |s| s.bg(p.btn_hover).text_color(p.text_primary).cursor_pointer())
                         .on_mouse_down(
@@ -1783,7 +2029,7 @@ impl LauncherView {
                 .flex()
                 .flex_col()
                 .flex_shrink_0()
-                .w(px(252.))
+                .w(px(m.menu_w))
                 .h_full()
                 .bg(p.surface_subtle)
                 .border_l_1()
@@ -1815,7 +2061,7 @@ impl LauncherView {
                     .border_color(p.divider)
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(m.tag_font))
                             .text_color(p.text_muted)
                             .child("快捷"),
                     )
@@ -1827,7 +2073,7 @@ impl LauncherView {
                             .py(px(3.))
                             .rounded(px(5.))
                             .bg(p.btn_bg)
-                            .text_size(px(12.))
+                            .text_size(px(m.btn_font))
                             .text_color(p.text_secondary)
                             .hover(move |s| s.bg(p.btn_hover).text_color(p.text_primary).cursor_pointer())
                             .on_mouse_down(
@@ -1847,13 +2093,14 @@ impl LauncherView {
     }
 
     fn render_file_managers_tab(&mut self, p: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let m = self.current_metrics();
         let cfg = self
             .config
             .read()
             .map(|c| c.clone())
             .unwrap_or_else(|_| AppConfig::generate_default());
         let is_exp_default = cfg.is_default_explorer();
-        let active_id = cfg.active_file_manager().map(|m| m.id.clone());
+        let active_id = cfg.active_file_manager().map(|fm| fm.id.clone());
 
         let mut list_inner = div().flex().flex_col().w_full();
 
@@ -1877,10 +2124,15 @@ impl LauncherView {
                             .flex_shrink_0()
                             .items_center()
                             .justify_center()
-                            .w(px(22.))
-                            .h(px(22.))
+                            .w(px(m.dock_icon_sz + 2.0))
+                            .h(px(m.dock_icon_sz + 2.0))
                             .mr(px(9.))
-                            .child(img(ico).w(px(20.)).h(px(20.)).object_fit(ObjectFit::Contain))
+                            .child(
+                                img(ico)
+                                    .w(px(m.dock_icon_sz))
+                                    .h(px(m.dock_icon_sz))
+                                    .object_fit(ObjectFit::Contain),
+                            )
                     }),
                 )
                 .child(
@@ -1892,16 +2144,16 @@ impl LauncherView {
                         .gap(px(1.))
                         .child(
                             div()
-                                .text_size(px(13.))
-                                .line_height(px(17.))
+                                .text_size(px(m.settings_title_font))
+                                .line_height(px(m.settings_title_lh))
                                 .text_color(p.text_primary)
                                 .truncate()
                                 .child("Windows 资源管理器"),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
-                                .line_height(px(15.))
+                                .text_size(px(m.settings_sub_font))
+                                .line_height(px(m.settings_sub_lh))
                                 .text_color(p.text_muted)
                                 .truncate()
                                 .child("系统内置 · explorer.exe"),
@@ -1926,7 +2178,7 @@ impl LauncherView {
                                 } else {
                                     p.btn_bg
                                 })
-                                .text_size(px(11.5))
+                                .text_size(px(m.settings_sub_font))
                                 .text_color(if is_exp_default {
                                     p.accent_soft_fg
                                 } else {
@@ -1952,7 +2204,7 @@ impl LauncherView {
                                 } else {
                                     p.window_bg
                                 })
-                                .text_size(px(11.5))
+                                .text_size(px(m.settings_sub_font))
                                 .text_color(if cfg.explorer_auto_switch {
                                     p.accent
                                 } else {
@@ -2004,10 +2256,15 @@ impl LauncherView {
                             .flex_shrink_0()
                             .items_center()
                             .justify_center()
-                            .w(px(22.))
-                            .h(px(22.))
+                            .w(px(m.dock_icon_sz + 2.0))
+                            .h(px(m.dock_icon_sz + 2.0))
                             .mr(px(9.))
-                            .child(img(ico).w(px(20.)).h(px(20.)).object_fit(ObjectFit::Contain))
+                            .child(
+                                img(ico)
+                                    .w(px(m.dock_icon_sz))
+                                    .h(px(m.dock_icon_sz))
+                                    .object_fit(ObjectFit::Contain),
+                            )
                     }))
                     .child(
                         div()
@@ -2018,16 +2275,16 @@ impl LauncherView {
                             .gap(px(1.))
                             .child(
                                 div()
-                                    .text_size(px(13.))
-                                    .line_height(px(17.))
+                                    .text_size(px(m.settings_title_font))
+                                    .line_height(px(m.settings_title_lh))
                                     .text_color(p.text_primary)
                                     .truncate()
                                     .child(SharedString::from(fm.name.clone())),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .line_height(px(15.))
+                                    .text_size(px(m.settings_sub_font))
+                                    .line_height(px(m.settings_sub_lh))
                                     .text_color(p.text_muted)
                                     .truncate()
                                     .child(SharedString::from(fm.exe.clone())),
@@ -2048,7 +2305,7 @@ impl LauncherView {
                                     .py(px(3.5))
                                     .rounded(px(4.))
                                     .bg(if is_def { p.accent_soft_bg } else { p.btn_bg })
-                                    .text_size(px(11.5))
+                                    .text_size(px(m.settings_sub_font))
                                     .text_color(if is_def {
                                         p.accent_soft_fg
                                     } else {
@@ -2074,7 +2331,7 @@ impl LauncherView {
                                     } else {
                                         p.window_bg
                                     })
-                                    .text_size(px(11.5))
+                                    .text_size(px(m.settings_sub_font))
                                     .text_color(if sync_on { p.accent } else { p.text_muted })
                                     .hover(move |s| {
                                         s.bg(p.btn_hover).text_color(p.text_primary).cursor_pointer()
@@ -2093,7 +2350,7 @@ impl LauncherView {
                                     .px(px(7.))
                                     .py(px(3.5))
                                     .rounded(px(4.))
-                                    .text_size(px(11.5))
+                                    .text_size(px(m.settings_sub_font))
                                     .text_color(p.danger_text)
                                     .hover(move |s| s.bg(p.danger_hover_bg).cursor_pointer())
                                     .on_mouse_down(
@@ -2118,8 +2375,8 @@ impl LauncherView {
             .gap(px(10.))
             .child(
                 div()
-                    .text_size(px(11.5))
-                    .line_height(px(16.))
+                    .text_size(px(m.settings_sub_font))
+                    .line_height(px(m.settings_sub_lh))
                     .text_color(p.text_muted)
                     .child("「默认」用于打开目录与动作菜单；「联动」用于在文件对话框开启时自动后台同步目录并收入吸合栏"),
             )
@@ -2171,7 +2428,7 @@ impl LauncherView {
                             .py(px(6.))
                             .rounded(px(6.))
                             .bg(p.btn_bg)
-                            .text_size(px(12.))
+                            .text_size(px(m.btn_font))
                             .text_color(p.btn_text)
                             .hover(move |s| s.bg(p.btn_hover).cursor_pointer())
                             .on_mouse_down(
@@ -2189,7 +2446,7 @@ impl LauncherView {
                             .py(px(6.))
                             .rounded(px(6.))
                             .bg(p.accent)
-                            .text_size(px(12.))
+                            .text_size(px(m.btn_font))
                             .text_color(p.accent_text)
                             .hover(move |s| s.bg(p.accent_hover).cursor_pointer())
                             .on_mouse_down(
@@ -2204,6 +2461,7 @@ impl LauncherView {
     }
 
     fn render_index_scope_tab(&mut self, p: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let m = self.current_metrics();
         let cfg = self
             .config
             .read()
@@ -2238,7 +2496,7 @@ impl LauncherView {
                     .py(px(3.5))
                     .rounded(px(5.))
                     .bg(if selected { p.accent_soft_bg } else { p.btn_bg })
-                    .text_size(px(11.5))
+                    .text_size(px(m.settings_sub_font))
                     .text_color(if selected {
                         p.accent_soft_fg
                     } else {
@@ -2264,7 +2522,7 @@ impl LauncherView {
                     .items_center()
                     .justify_center()
                     .h(px(120.))
-                    .text_size(px(12.))
+                    .text_size(px(m.btn_font))
                     .text_color(p.text_muted)
                     .child("未单独指定目录（默认索引全部固定 NTFS 分区）"),
             );
@@ -2294,7 +2552,7 @@ impl LauncherView {
                                 .justify_center()
                                 .w(px(20.))
                                 .mr(px(6.))
-                                .text_size(px(12.))
+                                .text_size(px(m.settings_sub_font))
                                 .text_color(p.text_muted)
                                 .child(SharedString::from(num_str)),
                         )
@@ -2304,17 +2562,22 @@ impl LauncherView {
                                 .flex_shrink_0()
                                 .items_center()
                                 .justify_center()
-                                .w(px(20.))
-                                .h(px(20.))
+                                .w(px(m.dock_icon_sz))
+                                .h(px(m.dock_icon_sz))
                                 .mr(px(8.))
-                                .child(img(ico).w(px(20.)).h(px(20.)).object_fit(ObjectFit::Contain))
+                                .child(
+                                    img(ico)
+                                        .w(px(m.dock_icon_sz))
+                                        .h(px(m.dock_icon_sz))
+                                        .object_fit(ObjectFit::Contain),
+                                )
                         }))
                         .child(
                             div()
                                 .flex_1()
                                 .overflow_hidden()
-                                .text_size(px(12.5))
-                                .line_height(px(17.))
+                                .text_size(px(m.settings_title_font))
+                                .line_height(px(m.settings_title_lh))
                                 .text_color(p.text_primary)
                                 .truncate()
                                 .child(SharedString::from(norm)),
@@ -2333,7 +2596,7 @@ impl LauncherView {
                                         .py(px(2.))
                                         .rounded(px(4.))
                                         .bg(p.surface_subtle)
-                                        .text_size(px(10.5))
+                                        .text_size(px(m.badge_font))
                                         .text_color(p.accent)
                                         .child("整盘")
                                 }))
@@ -2343,7 +2606,7 @@ impl LauncherView {
                                         .px(px(7.))
                                         .py(px(3.))
                                         .rounded(px(4.))
-                                        .text_size(px(11.5))
+                                        .text_size(px(m.settings_sub_font))
                                         .text_color(p.danger_text)
                                         .hover(move |s| s.bg(p.danger_hover_bg).cursor_pointer())
                                         .on_mouse_down(
@@ -2382,7 +2645,7 @@ impl LauncherView {
                             .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(m.btn_font))
                                     .text_color(if is_mft { p.accent } else { p.text_secondary })
                                     .child(SharedString::from(if is_updating {
                                         format!("正在更新索引…（当前已收录 {} 项）", idx_count)
@@ -2400,7 +2663,7 @@ impl LauncherView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(m.settings_sub_font))
                                     .text_color(p.text_muted)
                                     .child("增删单盘目录仅重扫变动盘（未改盘免重扫），下次启动秒级续传"),
                             ),
@@ -2446,7 +2709,7 @@ impl LauncherView {
                             .py(px(6.))
                             .rounded(px(6.))
                             .bg(p.btn_bg)
-                            .text_size(px(12.))
+                            .text_size(px(m.btn_font))
                             .text_color(p.btn_text)
                             .hover(move |s| s.bg(p.btn_hover).cursor_pointer())
                             .on_mouse_down(
@@ -2464,7 +2727,7 @@ impl LauncherView {
                             .py(px(6.))
                             .rounded(px(6.))
                             .bg(p.accent)
-                            .text_size(px(12.))
+                            .text_size(px(m.btn_font))
                             .text_color(p.accent_text)
                             .hover(move |s| s.bg(p.accent_hover).cursor_pointer())
                             .on_mouse_down(
@@ -2479,12 +2742,14 @@ impl LauncherView {
     }
 
     fn render_settings_body(&mut self, p: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let m = self.current_metrics();
         let cfg = self
             .config
             .read()
             .map(|c| c.clone())
             .unwrap_or_else(|_| AppConfig::generate_default());
         let autostart_on = self.autostart_enabled;
+        let admin_on = self.is_elevated;
 
         let seg_btn = |id: &'static str, active: bool, label: &'static str| {
             div()
@@ -2493,7 +2758,7 @@ impl LauncherView {
                 .py(px(4.))
                 .rounded(px(5.))
                 .bg(if active { p.seg_active_bg } else { p.seg_track_bg })
-                .text_size(px(12.))
+                .text_size(px(m.btn_font))
                 .text_color(if active { p.seg_active_fg } else { p.text_secondary })
                 .hover(move |s| {
                     s.bg(if active { p.seg_active_bg } else { p.btn_hover })
@@ -2505,11 +2770,11 @@ impl LauncherView {
         let toggle_pill = |id: &'static str, active: bool, label: &'static str| {
             div()
                 .id(id)
-                .px(px(10.))
+                .px(px(9.))
                 .py(px(5.))
                 .rounded(px(6.))
                 .bg(if active { p.accent_soft_bg } else { p.btn_bg })
-                .text_size(px(12.))
+                .text_size(px(m.btn_font))
                 .text_color(if active { p.accent_soft_fg } else { p.text_secondary })
                 .hover(move |s| s.opacity(0.88).cursor_pointer())
                 .child(label)
@@ -2541,7 +2806,7 @@ impl LauncherView {
                             .justify_center()
                             .w(px(20.))
                             .mr(px(6.))
-                            .text_size(px(12.))
+                            .text_size(px(m.settings_sub_font))
                             .text_color(if idx < 9 { p.accent } else { p.text_muted })
                             .child(SharedString::from(num_str)),
                     )
@@ -2551,10 +2816,15 @@ impl LauncherView {
                             .flex_shrink_0()
                             .items_center()
                             .justify_center()
-                            .w(px(20.))
-                            .h(px(20.))
+                            .w(px(m.dock_icon_sz))
+                            .h(px(m.dock_icon_sz))
                             .mr(px(8.))
-                            .child(img(ico).w(px(20.)).h(px(20.)).object_fit(ObjectFit::Contain))
+                            .child(
+                                img(ico)
+                                    .w(px(m.dock_icon_sz))
+                                    .h(px(m.dock_icon_sz))
+                                    .object_fit(ObjectFit::Contain),
+                            )
                     }))
                     .child(
                         div()
@@ -2565,16 +2835,16 @@ impl LauncherView {
                             .gap(px(1.))
                             .child(
                                 div()
-                                    .text_size(px(13.))
-                                    .line_height(px(17.))
+                                    .text_size(px(m.settings_title_font))
+                                    .line_height(px(m.settings_title_lh))
                                     .text_color(p.text_primary)
                                     .truncate()
                                     .child(SharedString::from(sc.name.clone())),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .line_height(px(15.))
+                                    .text_size(px(m.settings_sub_font))
+                                    .line_height(px(m.settings_sub_lh))
                                     .text_color(p.text_muted)
                                     .truncate()
                                     .child(SharedString::from(sc.target.clone())),
@@ -2594,7 +2864,7 @@ impl LauncherView {
                                     .py(px(3.))
                                     .rounded(px(4.))
                                     .bg(if sc.in_quick_bar { p.row_selected_bg } else { p.window_bg })
-                                    .text_size(px(11.5))
+                                    .text_size(px(m.settings_sub_font))
                                     .text_color(if sc.in_quick_bar { p.accent } else { p.text_muted })
                                     .hover(move |s| s.bg(p.btn_hover).text_color(p.text_primary).cursor_pointer())
                                     .on_mouse_down(
@@ -2611,7 +2881,7 @@ impl LauncherView {
                                     .px(px(7.))
                                     .py(px(3.))
                                     .rounded(px(4.))
-                                    .text_size(px(11.5))
+                                    .text_size(px(m.settings_sub_font))
                                     .text_color(p.text_secondary)
                                     .hover(move |s| s.bg(p.btn_hover).text_color(p.text_primary).cursor_pointer())
                                     .on_mouse_down(
@@ -2628,7 +2898,7 @@ impl LauncherView {
                                     .px(px(7.))
                                     .py(px(3.))
                                     .rounded(px(4.))
-                                    .text_size(px(11.5))
+                                    .text_size(px(m.settings_sub_font))
                                     .text_color(p.danger_text)
                                     .hover(move |s| s.bg(p.danger_hover_bg).cursor_pointer())
                                     .on_mouse_down(
@@ -2666,7 +2936,7 @@ impl LauncherView {
                             .gap(px(10.))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(m.btn_font))
                                     .text_color(p.text_secondary)
                                     .child("外观"),
                             )
@@ -2719,9 +2989,82 @@ impl LauncherView {
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(m.btn_font))
                                     .text_color(p.text_secondary)
-                                    .child("默认打开器"),
+                                    .child("尺寸"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .p(px(2.))
+                                    .gap(px(2.))
+                                    .rounded(px(6.))
+                                    .bg(p.seg_track_bg)
+                                    .child(
+                                        seg_btn(
+                                            "size-compact",
+                                            cfg.window_size == WindowSizeTier::Compact,
+                                            "紧凑",
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.set_window_size(
+                                                    WindowSizeTier::Compact,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        seg_btn(
+                                            "size-standard",
+                                            cfg.window_size == WindowSizeTier::Standard,
+                                            "标准",
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.set_window_size(
+                                                    WindowSizeTier::Standard,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        seg_btn(
+                                            "size-large",
+                                            cfg.window_size == WindowSizeTier::Large,
+                                            "宽大",
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.set_window_size(
+                                                    WindowSizeTier::Large,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(m.btn_font))
+                                    .text_color(p.text_secondary)
+                                    .child("打开器"),
                             )
                             .child(
                                 div()
@@ -2730,7 +3073,7 @@ impl LauncherView {
                                     .py(px(4.))
                                     .rounded(px(6.))
                                     .bg(p.btn_bg)
-                                    .text_size(px(12.))
+                                    .text_size(px(m.btn_font))
                                     .text_color(p.text_primary)
                                     .hover(move |s| s.bg(p.btn_hover).cursor_pointer())
                                     .on_mouse_down(
@@ -2759,7 +3102,7 @@ impl LauncherView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(6.))
                             .child(
                                 toggle_pill(
                                     "toggle-dock",
@@ -2804,6 +3147,23 @@ impl LauncherView {
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| this.toggle_autostart(cx)),
                                 ),
+                            )
+                            .child(
+                                toggle_pill(
+                                    "toggle-admin",
+                                    admin_on,
+                                    if admin_on {
+                                        "管理员 · 开"
+                                    } else {
+                                        "管理员 · 关"
+                                    },
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.toggle_admin_mode(window, cx);
+                                    }),
+                                ),
                             ),
                     )
                     .child(
@@ -2814,7 +3174,7 @@ impl LauncherView {
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(m.btn_font))
                                     .text_color(p.text_secondary)
                                     .child("双击节奏"),
                             )
@@ -2876,7 +3236,7 @@ impl LauncherView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(m.btn_font))
                                     .text_color(p.text_secondary)
                                     .child(SharedString::from(format!(
                                         "自定义快捷方式（{}）",
@@ -2885,7 +3245,7 @@ impl LauncherView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(m.footer_font))
                                     .text_color(p.text_muted)
                                     .child("滚轮上下滚动"),
                             ),
@@ -2940,7 +3300,7 @@ impl LauncherView {
                             .py(px(6.))
                             .rounded(px(6.))
                             .bg(p.btn_bg)
-                            .text_size(px(12.))
+                            .text_size(px(m.btn_font))
                             .text_color(p.btn_text)
                             .hover(move |s| s.bg(p.btn_hover).cursor_pointer())
                             .on_mouse_down(
@@ -2958,7 +3318,7 @@ impl LauncherView {
                             .py(px(6.))
                             .rounded(px(6.))
                             .bg(p.accent)
-                            .text_size(px(12.))
+                            .text_size(px(m.btn_font))
                             .text_color(p.accent_text)
                             .hover(move |s| s.bg(p.accent_hover).cursor_pointer())
                             .on_mouse_down(
@@ -3020,6 +3380,7 @@ impl_launcher_digit_handlers!(
 impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.current_palette();
+        let m = self.current_metrics();
         let is_settings = self.mode == ViewMode::Settings;
         let idx_count = self.index.count();
         let scanning = self.index.is_scanning();
@@ -3029,14 +3390,15 @@ impl Render for LauncherView {
             .map(|c| c.active_file_manager_label())
             .unwrap_or_else(|_| "Explorer".into());
 
+        let admin_tag = if self.is_elevated { " · 管理员" } else { "" };
         let footer_left = if let Some(msg) = &self.toast_msg {
             msg.clone()
         } else if scanning {
             format!("正在索引… {}", idx_count)
         } else if self.index.backend() == IndexBackend::NtfsMft {
-            format!("MFT · {} 项 · {}", idx_count, fm_label)
+            format!("MFT{} · {} 项 · {}", admin_tag, idx_count, fm_label)
         } else {
-            format!("{} 项 · {}", idx_count, fm_label)
+            format!("{}{} 项 · {}", idx_count, admin_tag, fm_label)
         };
 
         let header = if is_settings {
@@ -3045,7 +3407,7 @@ impl Render for LauncherView {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .h(px(46.))
+                .h(px(m.settings_header_h))
                 .px(px(14.))
                 .bg(p.window_bg)
                 .border_b_1()
@@ -3062,7 +3424,7 @@ impl Render for LauncherView {
                                 .px(px(8.))
                                 .py(px(4.))
                                 .rounded(px(5.))
-                                .text_size(px(12.5))
+                                .text_size(px(m.btn_font))
                                 .text_color(p.text_secondary)
                                 .hover(move |s| s.bg(p.btn_hover).text_color(p.text_primary).cursor_pointer())
                                 .on_mouse_down(
@@ -3095,7 +3457,7 @@ impl Render for LauncherView {
                                         } else {
                                             p.seg_track_bg
                                         })
-                                        .text_size(px(12.))
+                                        .text_size(px(m.btn_font))
                                         .text_color(if self.settings_tab == SettingsTab::General {
                                             p.seg_active_fg
                                         } else {
@@ -3122,7 +3484,7 @@ impl Render for LauncherView {
                                         } else {
                                             p.seg_track_bg
                                         })
-                                        .text_size(px(12.))
+                                        .text_size(px(m.btn_font))
                                         .text_color(
                                             if self.settings_tab == SettingsTab::FileManagers {
                                                 p.seg_active_fg
@@ -3151,7 +3513,7 @@ impl Render for LauncherView {
                                         } else {
                                             p.seg_track_bg
                                         })
-                                        .text_size(px(12.))
+                                        .text_size(px(m.btn_font))
                                         .text_color(
                                             if self.settings_tab == SettingsTab::IndexScope {
                                                 p.seg_active_fg
@@ -3183,7 +3545,7 @@ impl Render for LauncherView {
                                 .px(px(8.))
                                 .py(px(4.))
                                 .rounded(px(5.))
-                                .text_size(px(12.))
+                                .text_size(px(m.btn_font))
                                 .text_color(p.text_secondary)
                                 .hover(move |s| s.bg(p.btn_hover).text_color(p.text_primary).cursor_pointer())
                                 .on_mouse_down(
@@ -3202,7 +3564,7 @@ impl Render for LauncherView {
                                 .px(px(8.))
                                 .py(px(4.))
                                 .rounded(px(5.))
-                                .text_size(px(12.))
+                                .text_size(px(m.btn_font))
                                 .text_color(p.text_muted)
                                 .hover(move |s| s.bg(p.btn_hover).text_color(p.text_primary).cursor_pointer())
                                 .on_mouse_down(MouseButton::Left, |_, _, _| {
@@ -3217,7 +3579,7 @@ impl Render for LauncherView {
                 .flex()
                 .flex_row()
                 .items_center()
-                .h(px(48.))
+                .h(px(m.header_h))
                 .px(px(14.))
                 .gap(px(10.))
                 .bg(p.window_bg)
@@ -3228,9 +3590,9 @@ impl Render for LauncherView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .h(px(22.))
-                        .text_size(px(14.5))
-                        .line_height(px(22.))
+                        .h(px(m.input_font + 6.0))
+                        .text_size(px(m.input_font))
+                        .line_height(px(m.input_font + 6.0))
                         .text_color(p.text_muted)
                         .child("⌕"),
                 )
@@ -3241,10 +3603,10 @@ impl Render for LauncherView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .h(px(26.))
-                        .px(px(9.))
+                        .h(px(28.))
+                        .px(px(10.))
                         .rounded(px(5.))
-                        .text_size(px(12.))
+                        .text_size(px(m.btn_font))
                         .line_height(px(20.))
                         .text_color(p.text_secondary)
                         .hover(move |s| s.bg(p.btn_hover).text_color(p.text_primary).cursor_pointer())
@@ -3276,6 +3638,53 @@ impl Render for LauncherView {
             .size_full()
             .bg(p.window_bg)
             .overflow_hidden()
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if this.mode != ViewMode::Search {
+                    this.drag_candidate = None;
+                    return;
+                }
+                let triggered = if let Some((_, start_pos, target)) = this.drag_candidate.as_ref() {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.drag_candidate = None;
+                        None
+                    } else if !target.is_empty()
+                        && ((ev.position.x - start_pos.x).abs() >= px(5.)
+                            || (ev.position.y - start_pos.y).abs() >= px(5.))
+                    {
+                        Some(target.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(drag_path) = triggered {
+                    this.begin_native_drag(drag_path, cx);
+                }
+            }))
+            .on_mouse_exit(cx.listener(|this, _, _, cx| {
+                if this.mode == ViewMode::Search && win32_bridge::is_left_mouse_button_down() {
+                    if let Some((_, _, target)) = this.drag_candidate.as_ref() {
+                        if !target.is_empty() {
+                            let drag_path = target.clone();
+                            this.begin_native_drag(drag_path, cx);
+                        }
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.drag_candidate = None;
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.drag_candidate = None;
+                }),
+            )
             .key_context(ctx_name)
             .track_focus(&self.focus_handle(cx))
             .on_action(cx.listener(Self::move_up))
@@ -3330,12 +3739,12 @@ impl Render for LauncherView {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .h(px(30.))
+                .h(px(m.footer_h))
                 .px(px(14.))
                 .bg(p.surface_subtle)
                 .border_t_1()
                 .border_color(p.divider)
-                .text_size(px(11.))
+                .text_size(px(m.footer_font))
                 .text_color(p.text_muted)
                 .child(SharedString::from(footer_left))
                 .child(if is_settings {
@@ -3343,7 +3752,7 @@ impl Render for LauncherView {
                 } else if self.action_menu_open {
                     "Enter / 1~9 执行 · ← / Esc 返回列表"
                 } else {
-                    "Enter 打开 · → 动作菜单 · Alt+1~9 直达 · Ctrl+D 收藏"
+                    "Enter 打开 · 拖拽发送 · → 菜单 · Alt+1~9 直达"
                 }),
         )
     }

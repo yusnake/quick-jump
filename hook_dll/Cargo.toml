@@ -1,6 +1,6 @@
 [package]
 name = "quick-jump-hook"
-version = "1.0.0"
+version = "1.2.0"
 edition = "2021"
 description = "QuickJump 定向文件对话框线程轻钩子（进程内调用 IShellBrowser::BrowseObject 实现无感静默瞬跳）"
 

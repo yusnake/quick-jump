@@ -6,7 +6,7 @@ mod index;
 mod ui;
 mod win32_bridge;
 
-use config::{AppConfig, RecentStore};
+use config::{AppConfig, FrecencyStore, RecentStore};
 use gpui::{
     point, prelude::*, px, size, App, AsyncApp, Bounds, KeyBinding, WindowBackgroundAppearance,
     WindowBounds, WindowKind, WindowOptions,
@@ -16,13 +16,13 @@ use index::FileIndex;
 use std::sync::{Arc, RwLock};
 use ui::dockbar::{
     DockBarView, DockConfirm, DockDismiss, DockMoveDown, DockMoveUp, DockSlot1, DockSlot2,
-    DockSlot3, DockSlot4, DockSlot5, DockSlot6, DOCKBAR_COLLAPSED_HEIGHT,
+    DockSlot3, DockSlot4, DockSlot5, DockSlot6,
 };
 use ui::launcher::{
     CloseActionMenu, Confirm, ConfirmReveal, CopyPath, Dismiss, LauncherView, MenuDigit1,
     MenuDigit2, MenuDigit3, MenuDigit4, MenuDigit5, MenuDigit6, MenuDigit7, MenuDigit8, MenuDigit9,
     MoveDown, MoveUp, OpenActionMenu, QuickSlot1, QuickSlot2, QuickSlot3, QuickSlot4, QuickSlot5,
-    QuickSlot6, QuickSlot7, QuickSlot8, QuickSlot9, TogglePin, LAUNCHER_HEIGHT, LAUNCHER_WIDTH,
+    QuickSlot6, QuickSlot7, QuickSlot8, QuickSlot9, TogglePin,
 };
 use ui::text_input::{
     Backspace, Copy, Cut, Delete, End, Home, Left, Paste, Right, SelectAll, SelectLeft,
@@ -39,8 +39,30 @@ fn write_crash_log(msg: &str) {
 }
 
 fn main() {
-    if !win32_bridge::ensure_single_instance() {
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    let elevated_enable = cli_args.iter().any(|a| a == "--elevated-enable");
+    let wait_takeover = elevated_enable || cli_args.iter().any(|a| a == "--wait-takeover");
+    let open_settings_on_start = cli_args.iter().any(|a| a == "--open-settings");
+    let keep_autostart_arg = cli_args.iter().any(|a| a == "--autostart=1");
+
+    if !win32_bridge::ensure_single_instance_with_wait(if wait_takeover { 3500 } else { 0 }) {
         return;
+    }
+
+    // 若本次是由设置页「管理员模式」提权接管启动，在拿到单实例锁后同步更新无 UAC 计划任务
+    let mut startup_toast: Option<String> = None;
+    if elevated_enable && win32_bridge::is_current_process_elevated() {
+        if keep_autostart_arg || win32_bridge::is_autostart_enabled() {
+            if win32_bridge::install_elevated_autostart_task() {
+                startup_toast = Some("已开启管理员模式（支持 Argus，开机免 UAC 自动提权）".into());
+            } else {
+                startup_toast = Some("已切入管理员模式（计划任务创建失败，请重试开机自启）".into());
+            }
+        } else {
+            startup_toast = Some("已切入管理员模式（开启「开机自启」即可免 UAC 随系统提权）".into());
+        }
+    } else if wait_takeover && !win32_bridge::is_current_process_elevated() {
+        startup_toast = Some("已切回普通用户模式".into());
     }
     // 将 Rayon 并行检索线程池限制为 4 线程（全盘百万级检索仍仅需数毫秒，节省常驻线程开销）
     let _ = rayon::ThreadPoolBuilder::new().num_threads(4).build_global();
@@ -54,6 +76,7 @@ fn main() {
 
     let shared_cfg = Arc::new(RwLock::new(cfg.clone()));
     let shared_recent = Arc::new(RwLock::new(RecentStore::load()));
+    let shared_frecency = Arc::new(RwLock::new(FrecencyStore::load()));
     let file_index = FileIndex::new();
 
     // 先建事件通道并注入索引引擎，保证热加载/重扫完成事件不丢失
@@ -71,11 +94,12 @@ fn main() {
     application().run(move |cx: &mut App| {
         bind_keys(cx);
 
-        // 1. 创建全局快速访问悬浮窗（内嵌简易配置面板）
-        let launcher_bounds =
-            Bounds::centered(None, size(px(LAUNCHER_WIDTH), px(LAUNCHER_HEIGHT)), cx);
+        // 1. 创建全局快速访问悬浮窗（内嵌简易配置面板，按配置档位初始化尺寸）
+        let (init_w, init_h) = cfg.window_size.launcher_size();
+        let launcher_bounds = Bounds::centered(None, size(px(init_w), px(init_h)), cx);
         let launcher_cfg = Arc::clone(&shared_cfg);
         let launcher_rec = Arc::clone(&shared_recent);
+        let launcher_frec = Arc::clone(&shared_frecency);
         let launcher_idx = file_index.clone();
         let launcher_tx = tx.clone();
 
@@ -96,6 +120,7 @@ fn main() {
                         launcher_cfg,
                         cfg_mtime,
                         launcher_rec,
+                        launcher_frec,
                         launcher_idx,
                         launcher_tx,
                         window,
@@ -106,12 +131,14 @@ fn main() {
         );
 
         // 2. 创建文件对话框底部吸合快捷栏（默认单行极简输入框，点击或 Ctrl+G 原地展开选目录）
+        let dock_init_h = cfg.window_size.metrics().dock_collapsed_h;
         let dock_bounds = Bounds::new(
             point(px(-2000.), px(-2000.)),
-            size(px(640.), px(DOCKBAR_COLLAPSED_HEIGHT)),
+            size(px(640.), px(dock_init_h)),
         );
         let dock_cfg = Arc::clone(&shared_cfg);
         let dock_rec = Arc::clone(&shared_recent);
+        let dock_frec = Arc::clone(&shared_frecency);
         let dock_idx = file_index.clone();
 
         let dock_task = cx.open_window(
@@ -126,7 +153,7 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                cx.new(|cx| DockBarView::new(dock_cfg, dock_rec, dock_idx, window, cx))
+                cx.new(|cx| DockBarView::new(dock_cfg, dock_rec, dock_frec, dock_idx, window, cx))
             },
         );
 
@@ -141,6 +168,12 @@ fn main() {
             let Ok(dock_handle) = dock_task.await else {
                 return;
             };
+            if open_settings_on_start {
+                let toast_init = startup_toast.take();
+                let _ = launcher_handle.update(cx, |view, window, cx| {
+                    view.show_settings_with_toast(toast_init, window, cx);
+                });
+            }
             while let Ok(ev) = rx.recv_async().await {
                 match ev {
                     AppEvent::ToggleLauncher => {
@@ -156,12 +189,16 @@ fn main() {
                                     view.hide_popup(cx);
                                 });
                             } else {
-                                // 0ms 瞬开：在尚未持有 App/Window 借用前直接 Win32 ShowWindow，0 重入 + 0 异步延迟！
+                                // 0ms 瞬开：按当前档位尺寸在尚未持有 App/Window 借用前直接 Win32 ShowWindow，0 重入 + 0 异步延迟！
+                                let (lw, lh) = ev_cfg
+                                    .read()
+                                    .map(|c| c.window_size.launcher_size())
+                                    .unwrap_or((780.0, 580.0));
                                 let scale = launcher_handle
                                     .update(cx, |_, w, _| w.scale_factor())
                                     .unwrap_or(1.0);
-                                let w_phys = (LAUNCHER_WIDTH * scale).round() as i32;
-                                let h_phys = (LAUNCHER_HEIGHT * scale).round() as i32;
+                                let w_phys = (lw * scale).round() as i32;
+                                let h_phys = (lh * scale).round() as i32;
                                 win32_bridge::show_launcher_on_active_monitor(lhwnd, w_phys, h_phys);
                                 let _ = launcher_handle.update(cx, |view, window, cx| {
                                     view.show_popup_already_shown(window, cx);
@@ -268,6 +305,7 @@ fn main() {
                     }
                     AppEvent::Quit => {
                         ev_idx.flush_snapshot_if_dirty();
+                        win32_bridge::release_single_instance_mutex();
                         let _ = cx.update(|cx| cx.quit());
                         break;
                     }

@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::SystemTime;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -15,6 +16,237 @@ pub enum ThemeMode {
 impl Default for ThemeMode {
     fn default() -> Self {
         Self::System
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowSizeTier {
+    Compact,
+    Standard,
+    Large,
+}
+
+impl Default for WindowSizeTier {
+    fn default() -> Self {
+        Self::Standard
+    }
+}
+
+/// 随窗口尺寸档位（紧凑 / 标准 / 宽大）同步缩放的全局视觉排版与字号参数
+#[derive(Debug, Clone, Copy)]
+pub struct UiMetrics {
+    // 主搜索窗
+    pub launcher_w: f32,
+    pub launcher_h: f32,
+    pub header_h: f32,
+    pub settings_header_h: f32,
+    pub input_font: f32,
+    pub row_h: f32,
+    pub row_bar_h: f32,
+    pub idx_w: f32,
+    pub idx_font: f32,
+    pub icon_sz: f32,
+    pub name_font: f32,
+    pub name_lh: f32,
+    pub path_font: f32,
+    pub path_lh: f32,
+    pub badge_font: f32,
+    pub badge_lh: f32,
+    pub tag_font: f32,
+    pub chip_font: f32,
+    pub chip_lh: f32,
+    pub chip_icon_sz: f32,
+    pub footer_h: f32,
+    pub footer_font: f32,
+    pub btn_font: f32,
+    pub settings_input_font: f32,
+    pub settings_title_font: f32,
+    pub settings_title_lh: f32,
+    pub settings_sub_font: f32,
+    pub settings_sub_lh: f32,
+    pub menu_w: f32,
+    pub menu_header_h: f32,
+    pub menu_row_h: f32,
+    pub menu_font: f32,
+    pub menu_lh: f32,
+    pub menu_hint_font: f32,
+    // 对话框底部吸合栏
+    pub dock_collapsed_h: f32,
+    pub dock_expanded_h: f32,
+    pub dock_input_font: f32,
+    pub dock_toggle_w: f32,
+    pub dock_toggle_font: f32,
+    pub dock_row_h: f32,
+    pub dock_icon_sz: f32,
+    pub dock_name_font: f32,
+    pub dock_name_lh: f32,
+    pub dock_path_font: f32,
+    pub dock_path_lh: f32,
+    pub dock_tag_font: f32,
+}
+
+impl WindowSizeTier {
+    pub fn metrics(self) -> UiMetrics {
+        match self {
+            Self::Compact => UiMetrics {
+                launcher_w: 660.0,
+                launcher_h: 500.0,
+                header_h: 48.0,
+                settings_header_h: 46.0,
+                input_font: 15.0,
+                row_h: 42.0,
+                row_bar_h: 20.0,
+                idx_w: 16.0,
+                idx_font: 11.5,
+                icon_sz: 24.0,
+                name_font: 13.5,
+                name_lh: 18.0,
+                path_font: 11.5,
+                path_lh: 15.0,
+                badge_font: 10.5,
+                badge_lh: 14.0,
+                tag_font: 11.5,
+                chip_font: 12.0,
+                chip_lh: 16.0,
+                chip_icon_sz: 15.0,
+                footer_h: 30.0,
+                footer_font: 11.0,
+                btn_font: 12.0,
+                settings_input_font: 12.5,
+                settings_title_font: 13.0,
+                settings_title_lh: 17.0,
+                settings_sub_font: 11.5,
+                settings_sub_lh: 15.0,
+                menu_w: 252.0,
+                menu_header_h: 34.0,
+                menu_row_h: 32.0,
+                menu_font: 12.5,
+                menu_lh: 16.0,
+                menu_hint_font: 10.0,
+                dock_collapsed_h: 42.0,
+                dock_expanded_h: 296.0,
+                dock_input_font: 13.5,
+                dock_toggle_w: 56.0,
+                dock_toggle_font: 11.5,
+                dock_row_h: 38.0,
+                dock_icon_sz: 20.0,
+                dock_name_font: 13.0,
+                dock_name_lh: 16.0,
+                dock_path_font: 11.0,
+                dock_path_lh: 14.0,
+                dock_tag_font: 11.0,
+            },
+            Self::Standard => UiMetrics {
+                launcher_w: 780.0,
+                launcher_h: 580.0,
+                header_h: 52.0,
+                settings_header_h: 50.0,
+                input_font: 16.0,
+                row_h: 46.0,
+                row_bar_h: 22.0,
+                idx_w: 18.0,
+                idx_font: 12.0,
+                icon_sz: 26.0,
+                name_font: 14.5,
+                name_lh: 19.5,
+                path_font: 12.5,
+                path_lh: 16.5,
+                badge_font: 11.0,
+                badge_lh: 15.0,
+                tag_font: 12.0,
+                chip_font: 12.5,
+                chip_lh: 17.0,
+                chip_icon_sz: 16.0,
+                footer_h: 32.0,
+                footer_font: 12.0,
+                btn_font: 12.5,
+                settings_input_font: 13.0,
+                settings_title_font: 14.0,
+                settings_title_lh: 18.5,
+                settings_sub_font: 12.0,
+                settings_sub_lh: 16.0,
+                menu_w: 276.0,
+                menu_header_h: 38.0,
+                menu_row_h: 36.0,
+                menu_font: 13.5,
+                menu_lh: 18.0,
+                menu_hint_font: 10.5,
+                dock_collapsed_h: 46.0,
+                dock_expanded_h: 350.0,
+                dock_input_font: 14.5,
+                dock_toggle_w: 62.0,
+                dock_toggle_font: 12.0,
+                dock_row_h: 42.0,
+                dock_icon_sz: 22.0,
+                dock_name_font: 14.0,
+                dock_name_lh: 18.0,
+                dock_path_font: 12.0,
+                dock_path_lh: 15.5,
+                dock_tag_font: 11.5,
+            },
+            Self::Large => UiMetrics {
+                launcher_w: 920.0,
+                launcher_h: 680.0,
+                header_h: 58.0,
+                settings_header_h: 54.0,
+                input_font: 17.5,
+                row_h: 52.0,
+                row_bar_h: 26.0,
+                idx_w: 20.0,
+                idx_font: 13.0,
+                icon_sz: 30.0,
+                name_font: 16.0,
+                name_lh: 21.5,
+                path_font: 13.5,
+                path_lh: 18.0,
+                badge_font: 12.0,
+                badge_lh: 16.5,
+                tag_font: 13.0,
+                chip_font: 13.5,
+                chip_lh: 18.5,
+                chip_icon_sz: 18.0,
+                footer_h: 36.0,
+                footer_font: 12.5,
+                btn_font: 13.5,
+                settings_input_font: 14.0,
+                settings_title_font: 15.0,
+                settings_title_lh: 20.0,
+                settings_sub_font: 13.0,
+                settings_sub_lh: 17.5,
+                menu_w: 308.0,
+                menu_header_h: 42.0,
+                menu_row_h: 40.0,
+                menu_font: 14.5,
+                menu_lh: 19.5,
+                menu_hint_font: 11.5,
+                dock_collapsed_h: 50.0,
+                dock_expanded_h: 410.0,
+                dock_input_font: 15.5,
+                dock_toggle_w: 68.0,
+                dock_toggle_font: 13.0,
+                dock_row_h: 46.0,
+                dock_icon_sz: 24.0,
+                dock_name_font: 15.0,
+                dock_name_lh: 19.5,
+                dock_path_font: 13.0,
+                dock_path_lh: 17.0,
+                dock_tag_font: 12.5,
+            },
+        }
+    }
+
+    pub fn launcher_size(self) -> (f32, f32) {
+        let m = self.metrics();
+        (m.launcher_w, m.launcher_h)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "紧凑",
+            Self::Standard => "标准",
+            Self::Large => "宽大",
+        }
     }
 }
 
@@ -183,6 +415,9 @@ pub struct AppConfig {
     /// 界面主题："dark"（深色）、"light"（浅色）、"system"（跟随系统）
     #[serde(default)]
     pub theme: ThemeMode,
+    /// 窗口尺寸档位："compact"（660×500）、"standard"（780×580，默认）、"large"（920×680），同步缩放字号与行高
+    #[serde(default)]
+    pub window_size: WindowSizeTier,
     /// 默认目录打开器："explorer"、已配置管理器的 id/名称，或兼容旧版的 exe 完整路径
     #[serde(default = "default_file_manager")]
     pub file_manager: String,
@@ -244,8 +479,6 @@ fn default_exclude_dirs() -> Vec<String> {
         "__pycache__",
         "$Recycle.Bin",
         "System Volume Information",
-        "xwechat_files",
-        "Tencent Files",
         "WinSxS",
         "Cache",
         "Code Cache",
@@ -348,6 +581,7 @@ impl AppConfig {
 
         let mut cfg = Self {
             theme: ThemeMode::System,
+            window_size: WindowSizeTier::default(),
             file_manager: default_file_manager(),
             explorer_auto_switch: true,
             file_managers: Vec::new(),
@@ -494,6 +728,10 @@ impl AppConfig {
         Self::data_dir().join("recent.toml")
     }
 
+    pub fn frecency_path() -> PathBuf {
+        Self::data_dir().join("frecency.toml")
+    }
+
     pub fn load_or_create() -> (Self, Option<SystemTime>) {
         let path = Self::config_path();
         if path.exists() {
@@ -601,5 +839,178 @@ fn is_dir_writable(dir: &Path) -> bool {
             true
         }
         Err(_) => false,
+    }
+}
+
+/// 轻量级搜索习惯学习条目（Frecency = 频次 + 14 天半衰期时间衰减），持久化至 `frecency.toml`（上限 240 条，<15 KB）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrecencyEntry {
+    pub query: String,
+    pub target: String,
+    pub score: f32,
+    pub last_used_mins: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FrecencyStore {
+    #[serde(default)]
+    pub entries: Vec<FrecencyEntry>,
+}
+
+const FRECENCY_HALF_LIFE_MINS: f32 = 14.0 * 24.0 * 60.0;
+const FRECENCY_MAX_ENTRIES: usize = 240;
+
+static FRECENCY_SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+#[inline]
+pub(crate) fn now_unix_mins() -> u32 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 60) as u32)
+        .unwrap_or(0)
+}
+
+#[inline]
+fn decayed_score(entry: &FrecencyEntry, now_mins: u32) -> f32 {
+    let age = now_mins.saturating_sub(entry.last_used_mins) as f32;
+    entry.score * 0.5_f32.powf(age / FRECENCY_HALF_LIFE_MINS)
+}
+
+impl FrecencyStore {
+    pub fn load() -> Self {
+        let path = AppConfig::frecency_path();
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(store) = toml::from_str::<FrecencyStore>(&text) {
+                return store;
+            }
+        }
+        Self::default()
+    }
+
+    /// 记录一次用户主动打开动作：同时强化 `(query, target)` 精确匹配习惯与 `("", target)` 全局常用热度
+    pub fn record(&mut self, query: &str, target: &str) {
+        let t_norm = target.trim().trim_end_matches('\\').to_lowercase();
+        if t_norm.is_empty() {
+            return;
+        }
+        let q_norm = query.trim().to_lowercase();
+        let now_mins = now_unix_mins();
+
+        self.bump_pair("", &t_norm, now_mins);
+        if !q_norm.is_empty() && q_norm.len() <= 64 {
+            self.bump_pair(&q_norm, &t_norm, now_mins);
+        }
+
+        if self.entries.len() > FRECENCY_MAX_ENTRIES {
+            self.entries.sort_by(|a, b| {
+                decayed_score(b, now_mins)
+                    .partial_cmp(&decayed_score(a, now_mins))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            self.entries.truncate(FRECENCY_MAX_ENTRIES);
+        }
+
+        if let Ok(body) = toml::to_string_pretty(self) {
+            let path = AppConfig::frecency_path();
+            std::thread::spawn(move || {
+                let _guard = FRECENCY_SAVE_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let tmp = path.with_extension("toml.tmp");
+                if fs::write(&tmp, body).is_ok() {
+                    if fs::rename(&tmp, &path).is_err() {
+                        let _ = fs::remove_file(&path);
+                        let _ = fs::rename(&tmp, &path);
+                    }
+                }
+            });
+        }
+    }
+
+    fn bump_pair(&mut self, q_norm: &str, t_norm: &str, now_mins: u32) {
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.query == q_norm && e.target == t_norm)
+        {
+            let cur = decayed_score(existing, now_mins);
+            existing.score = (cur + 1.0).min(50.0);
+            existing.last_used_mins = now_mins;
+        } else {
+            self.entries.push(FrecencyEntry {
+                query: q_norm.to_string(),
+                target: t_norm.to_string(),
+                score: 1.0,
+                last_used_mins: now_mins,
+            });
+        }
+    }
+
+    /// 针对当前查询词构建候选目标的习惯加权表（仅遍历最多 240 条，<5μs，零热点开销）
+    pub fn build_bonus_map(&self, query_lower: &str) -> HashMap<String, i32> {
+        let mut map: HashMap<String, i32> = HashMap::new();
+        if self.entries.is_empty() {
+            return map;
+        }
+        let now_mins = now_unix_mins();
+        let q = query_lower.trim();
+        for e in &self.entries {
+            let s = decayed_score(e, now_mins);
+            if s < 0.05 {
+                continue;
+            }
+            let bonus = if !q.is_empty() && e.query == q {
+                // 完全相同关键词的历史偏好：1 次 +600，2 次 +1200，封顶 +2400，稳稳顶到第 1 位
+                (s * 600.0).min(2400.0) as i32
+            } else if !q.is_empty()
+                && !e.query.is_empty()
+                && (e.query.starts_with(q) || q.starts_with(e.query.as_str()))
+            {
+                // 前缀近似关键词偏好（如曾搜 zm，现搜 z 或 zma）：温和加权
+                (s * 240.0).min(850.0) as i32
+            } else if e.query.is_empty() {
+                // 全局高频打开偏好：轻微加分，不喧宾夺主
+                (s * 140.0).min(480.0) as i32
+            } else {
+                0
+            };
+            if bonus > 0 {
+                let slot = map.entry(e.target.clone()).or_insert(0);
+                *slot = (*slot).max(bonus);
+            }
+        }
+        map
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_frecency_decay_and_ranking() {
+        let now = now_unix_mins();
+        let mut store = FrecencyStore::default();
+        store.bump_pair("", r"d:\work\proj_a", now);
+        store.bump_pair("zm", r"d:\work\proj_a", now);
+        store.bump_pair("zm", r"d:\work\proj_a", now);
+        // 旧记录（28 天前，经过 2 个半衰期衰减为 1/4）
+        store.entries.push(FrecencyEntry {
+            query: "zm".into(),
+            target: r"d:\work\proj_old".into(),
+            score: 2.0,
+            last_used_mins: now.saturating_sub(28 * 24 * 60),
+        });
+
+        let bonuses = store.build_bonus_map("zm");
+        let a = bonuses.get(r"d:\work\proj_a").copied().unwrap_or(0);
+        let old = bonuses.get(r"d:\work\proj_old").copied().unwrap_or(0);
+        assert!(a >= 1100, "recent 2x match should get strong boost: {}", a);
+        assert!(a > old * 2, "recent should strongly beat 28-day old: {} vs {}", a, old);
+
+        // 前缀匹配 "z" 也应获得温和加成
+        let prefix_b = store.build_bonus_map("z");
+        let ap = prefix_b.get(r"d:\work\proj_a").copied().unwrap_or(0);
+        assert!(ap >= 400 && ap < a, "prefix boost unexpected: {}", ap);
     }
 }

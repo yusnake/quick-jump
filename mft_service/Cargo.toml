@@ -1,6 +1,6 @@
 [package]
 name = "quick-jump-mft"
-version = "1.0.0"
+version = "1.2.0"
 edition = "2021"
 description = "QuickJump Everything 原理单遍裸读 $MFT 与 USN 断点续传只读服务"
 build = "build.rs"

@@ -1,6 +1,6 @@
 [package]
 name = "quick-jump"
-version = "1.0.0"
+version = "1.2.0"
 edition = "2021"
 description = "基于 Rust + GPUI 的极速全盘检索与文件对话框瞬跳工具"
 build = "build.rs"
@@ -29,6 +29,8 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_DataExchange",

@@ -14,6 +14,7 @@
 # Local user runtime data & caches (never commit personal configs or MFT index)
 /config.toml
 /recent.toml
+/frecency.toml
 /index.qjc
 /index.qjc.tmp
 /crash.log

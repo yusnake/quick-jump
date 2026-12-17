@@ -76,6 +76,14 @@ impl TextInput {
         self
     }
 
+    pub fn set_font_size(&mut self, size_px: f32, cx: &mut Context<Self>) {
+        if (self.font_size_px - size_px).abs() > 0.01 {
+            self.font_size_px = size_px;
+            self.last_layout = None;
+            cx.notify();
+        }
+    }
+
     pub fn set_colors(
         &mut self,
         text_color: Rgba,

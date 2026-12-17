@@ -1,4 +1,6 @@
-use crate::config::{AppConfig, RecentStore, ShortcutKind, ThemeMode};
+use crate::config::{
+    AppConfig, FrecencyStore, RecentStore, ShortcutKind, ThemeMode, UiMetrics, WindowSizeTier,
+};
 use crate::icons;
 use crate::index::{FileIndex, ResultSource};
 use crate::ui::extract_hwnd;
@@ -29,9 +31,6 @@ actions!(
     ]
 );
 
-pub const DOCKBAR_COLLAPSED_HEIGHT: f32 = 42.0;
-pub const DOCKBAR_EXPANDED_HEIGHT: f32 = 296.0;
-
 #[derive(Debug, Clone)]
 struct DockCandidate {
     name: String,
@@ -47,6 +46,7 @@ pub struct DockBarView {
     _input_sub: Subscription,
     config: Arc<RwLock<AppConfig>>,
     recent: Arc<RwLock<RecentStore>>,
+    frecency: Arc<RwLock<FrecencyStore>>,
     index: FileIndex,
     dialog_hwnd: isize,
     dialog_rect: Option<ScreenRect>,
@@ -57,12 +57,14 @@ pub struct DockBarView {
     expand_upward: bool,
     scale_factor: f32,
     scroll_handle: ScrollHandle,
+    trim_gen: u64,
 }
 
 impl DockBarView {
     pub fn new(
         config: Arc<RwLock<AppConfig>>,
         recent: Arc<RwLock<RecentStore>>,
+        frecency: Arc<RwLock<FrecencyStore>>,
         index: FileIndex,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -72,17 +74,21 @@ impl DockBarView {
         // 不设 WS_EX_NOACTIVATE，以便用户主动点进输入框打字；弹出/跟随时用 SWP_NOACTIVATE 保证平时绝不抢焦点
         win32_bridge::configure_gpui_hwnd(hwnd, false);
 
-        let palette = ThemePalette::resolve(
-            config
-                .read()
-                .map(|c| c.theme)
-                .unwrap_or(ThemeMode::System),
-        );
+        let (palette, metrics) = config
+            .read()
+            .map(|c| (ThemePalette::resolve(c.theme), c.window_size.metrics()))
+            .unwrap_or_else(|_| {
+                (
+                    ThemePalette::resolve(ThemeMode::System),
+                    WindowSizeTier::default().metrics(),
+                )
+            });
         win32_bridge::set_hwnd_dark_mode(hwnd, palette.is_dark);
         win32_bridge::init_hide_hwnd(hwnd);
 
         let input = cx.new(|cx| {
-            let mut ti = TextInput::new("输入文件夹名或拼音快速跳转…", cx).with_font_size(13.5);
+            let mut ti = TextInput::new("输入文件夹名或拼音快速跳转…", cx)
+                .with_font_size(metrics.dock_input_font);
             ti.set_colors(
                 palette.text_primary,
                 palette.placeholder,
@@ -108,6 +114,7 @@ impl DockBarView {
             _input_sub: input_sub,
             config,
             recent,
+            frecency,
             index,
             dialog_hwnd: 0,
             dialog_rect: None,
@@ -118,7 +125,15 @@ impl DockBarView {
             expand_upward: false,
             scale_factor: window.scale_factor(),
             scroll_handle: ScrollHandle::new(),
+            trim_gen: 0,
         }
+    }
+
+    fn current_metrics(&self) -> UiMetrics {
+        self.config
+            .read()
+            .map(|c| c.window_size.metrics())
+            .unwrap_or_else(|_| WindowSizeTier::default().metrics())
     }
 
     fn current_palette(&self) -> ThemePalette {
@@ -132,17 +147,20 @@ impl DockBarView {
 
     fn sync_theme(&self, cx: &mut Context<Self>) {
         let p = self.current_palette();
+        let m = self.current_metrics();
         win32_bridge::set_hwnd_dark_mode(self.hwnd, p.is_dark);
         self.input.update(cx, |ti, cx| {
             ti.set_colors(p.text_primary, p.placeholder, p.selection_bg, cx);
+            ti.set_font_size(m.dock_input_font, cx);
         });
     }
 
     fn current_height_logical(&self) -> f32 {
+        let m = self.current_metrics();
         if self.expanded {
-            DOCKBAR_EXPANDED_HEIGHT
+            m.dock_expanded_h
         } else {
-            DOCKBAR_COLLAPSED_HEIGHT
+            m.dock_collapsed_h
         }
     }
 
@@ -160,7 +178,8 @@ impl DockBarView {
             return;
         };
         let hwnd = self.hwnd;
-        let collapsed_phys = (DOCKBAR_COLLAPSED_HEIGHT * self.scale_factor).round() as i32;
+        let m = self.current_metrics();
+        let collapsed_phys = (m.dock_collapsed_h * self.scale_factor).round() as i32;
         let desired_phys = (self.current_height_logical() * self.scale_factor).round() as i32;
         let expanded = self.expanded;
         cx.spawn(async move |this, cx| {
@@ -193,6 +212,9 @@ impl DockBarView {
         }
         let q = self.input.read(cx).text().to_string();
         self.rebuild_candidates(&q);
+        if self.dialog_hwnd != 0 {
+            self.sync_window_geometry_no_window(false, cx);
+        }
         cx.notify();
     }
 
@@ -235,8 +257,12 @@ impl DockBarView {
             .map(|c| c.clone())
             .unwrap_or_else(|_| AppConfig::generate_default());
         let rec = self.recent.read().map(|r| r.clone()).unwrap_or_default();
+        let frec_guard = self.frecency.read().ok();
         let limit = if q.is_empty() { 16 } else { 18 };
-        for hit in self.index.search(q, &cfg, &rec, true, limit) {
+        for hit in
+            self.index
+                .search_with_frecency(q, &cfg, &rec, frec_guard.as_deref(), true, limit)
+        {
             if !q.is_empty() && hit.kind != ShortcutKind::Folder {
                 continue;
             }
@@ -279,6 +305,7 @@ impl DockBarView {
             return;
         }
         self.sync_theme(cx);
+        self.trim_gen = self.trim_gen.wrapping_add(1);
 
         self.dialog_hwnd = dialog_hwnd;
         self.dialog_rect = Some(rect.clone());
@@ -306,6 +333,9 @@ impl DockBarView {
         self.explorer_dirs = explorer_dirs;
         let q = self.input.read(cx).text().to_string();
         self.rebuild_candidates(&q);
+        if self.dialog_hwnd != 0 {
+            self.sync_window_geometry_no_window(false, cx);
+        }
         cx.notify();
     }
 
@@ -359,6 +389,20 @@ impl DockBarView {
         self.dialog_rect = None;
         self.expanded = false;
         win32_bridge::hide_hwnd(self.hwnd);
+        self.trim_gen = self.trim_gen.wrapping_add(1);
+        let gen = self.trim_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(5))
+                .await;
+            let still_detached = this
+                .read_with(cx, |v, _| v.trim_gen == gen && v.dialog_hwnd == 0)
+                .unwrap_or(false);
+            if still_detached && !win32_bridge::is_hwnd_visible(win32_bridge::launcher_hwnd()) {
+                crate::index::trim_working_set();
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -370,6 +414,8 @@ impl DockBarView {
         if dlg == 0 {
             return;
         }
+        // 先捕获当前输入词（用于成功后写入 Frecency 习惯），再清空收起吸合栏
+        let query_text = self.input.read(cx).text().to_string();
         // 先干净收起吸合栏并清空输入，再在释放 GPUI 借用后按序完成收起 SetWindowPos 与目录切换！
         self.expanded = false;
         self.selected = 0;
@@ -378,9 +424,10 @@ impl DockBarView {
 
         let hwnd = self.hwnd;
         let rect_opt = self.dialog_rect.clone();
-        let collapsed_phys = (DOCKBAR_COLLAPSED_HEIGHT * self.scale_factor).round() as i32;
+        let collapsed_phys = (self.current_metrics().dock_collapsed_h * self.scale_factor).round() as i32;
         let target_path = item.path.clone();
         let recent_store = Arc::clone(&self.recent);
+        let frec_store = Arc::clone(&self.frecency);
 
         cx.spawn(async move |this, cx| {
             if let Some(rect) = rect_opt {
@@ -399,6 +446,9 @@ impl DockBarView {
             if win32_bridge::switch_dialog_path(dlg, &target_path) {
                 if let Ok(mut rec) = recent_store.write() {
                     rec.record(&target_path);
+                }
+                if let Ok(mut frec) = frec_store.write() {
+                    frec.record(&query_text, &target_path);
                 }
             }
             let _ = this.update(cx, |_, cx| cx.notify());
@@ -481,6 +531,7 @@ fn short_dir_name(path: &str) -> String {
 impl Render for DockBarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.current_palette();
+        let m = self.current_metrics();
         let expanded = self.expanded;
 
         // 顶部/底部单行极简输入框（flex_shrink_0 锁死高度 + 右侧定宽，确保收起态与展开态 0px 偏差！）
@@ -491,7 +542,7 @@ impl Render for DockBarView {
             .flex_shrink_0()
             .items_center()
             .w_full()
-            .h(px(DOCKBAR_COLLAPSED_HEIGHT))
+            .h(px(m.dock_collapsed_h))
             .px(px(12.))
             .gap(px(8.))
             .bg(p.window_bg)
@@ -509,10 +560,10 @@ impl Render for DockBarView {
                     .flex_shrink_0()
                     .items_center()
                     .justify_center()
-                    .w(px(16.))
+                    .w(px(18.))
                     .h_full()
-                    .text_size(px(13.5))
-                    .line_height(px(20.))
+                    .text_size(px(m.dock_input_font))
+                    .line_height(px(m.dock_input_font + 6.0))
                     .text_color(p.text_muted)
                     .child("⌕"),
             )
@@ -533,10 +584,10 @@ impl Render for DockBarView {
                     .flex_shrink_0()
                     .items_center()
                     .justify_center()
-                    .w(px(56.))
-                    .h(px(24.))
+                    .w(px(m.dock_toggle_w))
+                    .h(px(26.))
                     .rounded(px(4.))
-                    .text_size(px(11.5))
+                    .text_size(px(m.dock_toggle_font))
                     .line_height(px(20.))
                     .text_color(p.text_muted)
                     .hover(move |s| s.bg(p.btn_hover).text_color(p.text_primary).cursor_pointer())
@@ -600,7 +651,7 @@ impl Render for DockBarView {
                         .h(px(120.))
                         .items_center()
                         .justify_center()
-                        .text_size(px(12.5))
+                        .text_size(px(m.dock_name_font))
                         .text_color(p.text_muted)
                         .child("无匹配文件夹"),
                 );
@@ -622,7 +673,7 @@ impl Render for DockBarView {
                             .flex_shrink_0()
                             .items_center()
                             .justify_between()
-                            .h(px(38.))
+                            .h(px(m.dock_row_h))
                             .pr(px(10.))
                             .rounded(px(5.))
                             .bg(if is_sel { p.row_selected_bg } else { p.window_bg })
@@ -644,7 +695,7 @@ impl Render for DockBarView {
                             .child(
                                 div()
                                     .w(px(3.))
-                                    .h(px(18.))
+                                    .h(px((m.dock_row_h * 0.48).round()))
                                     .rounded(px(2.))
                                     .ml(px(2.))
                                     .mr(px(5.))
@@ -656,9 +707,9 @@ impl Render for DockBarView {
                                     .flex_shrink_0()
                                     .items_center()
                                     .justify_center()
-                                    .w(px(16.))
+                                    .w(px(m.idx_w))
                                     .mr(px(4.))
-                                    .text_size(px(11.5))
+                                    .text_size(px(m.dock_tag_font))
                                     .text_color(if is_sel { p.accent } else { p.text_muted })
                                     .child(SharedString::from(num_label)),
                             )
@@ -668,13 +719,13 @@ impl Render for DockBarView {
                                     .flex_shrink_0()
                                     .items_center()
                                     .justify_center()
-                                    .w(px(20.))
-                                    .h(px(20.))
+                                    .w(px(m.dock_icon_sz))
+                                    .h(px(m.dock_icon_sz))
                                     .mr(px(7.))
                                     .child(
                                         img(ico)
-                                            .w(px(20.))
-                                            .h(px(20.))
+                                            .w(px(m.dock_icon_sz))
+                                            .h(px(m.dock_icon_sz))
                                             .object_fit(ObjectFit::Contain),
                                     )
                             }))
@@ -700,8 +751,8 @@ impl Render for DockBarView {
                                             }))
                                             .child(
                                                 div()
-                                                    .text_size(px(13.))
-                                                    .line_height(px(16.))
+                                                    .text_size(px(m.dock_name_font))
+                                                    .line_height(px(m.dock_name_lh))
                                                     .text_color(p.text_primary)
                                                     .truncate()
                                                     .child(SharedString::from(item.name.clone())),
@@ -709,8 +760,8 @@ impl Render for DockBarView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.))
-                                            .line_height(px(14.))
+                                            .text_size(px(m.dock_path_font))
+                                            .line_height(px(m.dock_path_lh))
                                             .text_color(p.text_muted)
                                             .truncate()
                                             .child(SharedString::from(item.path.clone())),
@@ -719,7 +770,7 @@ impl Render for DockBarView {
                             .child(
                                 div()
                                     .ml(px(10.))
-                                    .text_size(px(11.))
+                                    .text_size(px(m.dock_tag_font))
                                     .text_color(if is_exp { p.dock_exp_dot } else { p.text_muted })
                                     .child(SharedString::from(item.tag.clone())),
                             ),

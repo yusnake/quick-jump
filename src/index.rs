@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, RecentStore, ShortcutKind};
+use crate::config::{now_unix_mins, AppConfig, FrecencyStore, RecentStore, ShortcutKind};
 use crate::win32_bridge::to_wide;
 use memchr::memmem;
 use pinyin::ToPinyinMulti;
@@ -173,8 +173,6 @@ struct ArenaStore {
     live_file_frn_map: HashMap<u64, u32>,
     /// 被用户选定纳入索引的根目录 FRN 集合（含整盘卷根 `make_frn_key(vol, 5)` 或具体子目录 FRN）
     allowed_root_keys: HashSet<u64>,
-    /// 被排除的 NTFS 目录 FRN 集合（供 USN 实时过滤排除子树下产生的新文件）
-    excluded_dir_keys: HashSet<u64>,
     /// 各 NTFS 卷最新的 USN Journal 游标（持久化进 `index.qjc`）
     vol_cursors: Vec<VolUsnCursor>,
     /// 当前索引对应的配置作用域哈希（`index_roots` + `exclude_dirs`）
@@ -199,7 +197,6 @@ impl ArenaStore {
             vol_file_frns: Vec::new(),
             live_file_frn_map: HashMap::new(),
             allowed_root_keys: HashSet::new(),
-            excluded_dir_keys: HashSet::new(),
             vol_cursors: Vec::new(),
             scope_hash: 0,
             vol_scope_hashes: Vec::new(),
@@ -263,13 +260,32 @@ impl ArenaStore {
 
     /// 按需沿 `parent_idx` 向上回溯拼出完整绝对路径（支持整盘卷根与自定义子目录锚点，耗时 ~150ns）
     fn reconstruct_path(&self, idx: u32) -> String {
+        let mut out = String::with_capacity(128);
+        self.reconstruct_path_into(idx, false, &mut out);
+        out
+    }
+
+    /// 将节点完整路径写入复用的 `out` 缓冲区（`lowercase=true` 用于路径段过滤热路径，零堆分配）
+    fn reconstruct_path_into(&self, idx: u32, lowercase: bool, out: &mut String) {
+        #[inline]
+        fn append(s: &str, lowercase: bool, out: &mut String) {
+            if lowercase {
+                push_lower_into(s, out);
+            } else {
+                out.push_str(s);
+            }
+        }
+
+        out.clear();
         let n = &self.nodes[idx as usize];
         if let Some(full) = self.full_paths.get(&idx) {
-            return full.to_string();
+            append(full, lowercase, out);
+            return;
         }
         let vol = n.vol_letter();
         if vol == 0 {
-            return self.name_of(n).to_string();
+            append(self.name_of(n), lowercase, out);
+            return;
         }
 
         let mut chain: SmallVec<[u32; 24]> = SmallVec::new();
@@ -288,22 +304,18 @@ impl ArenaStore {
             cur = p;
         }
 
-        let mut est_len = anchor_prefix.map_or(4, |s| s.len() + 2);
-        for &id in &chain {
-            est_len += self.nodes[id as usize].name_len as usize + 1;
-        }
-        let mut out = String::with_capacity(est_len + 4);
         if let Some(prefix) = anchor_prefix {
-            out.push_str(prefix.trim_end_matches('\\'));
+            append(prefix.trim_end_matches('\\'), lowercase, out);
         } else {
-            out.push(vol as char);
+            let v = vol as char;
+            out.push(if lowercase { v.to_ascii_lowercase() } else { v });
             out.push(':');
         }
         for &id in chain.iter().rev() {
             let seg = self.name_of(&self.nodes[id as usize]);
             if !seg.is_empty() {
                 out.push('\\');
-                out.push_str(seg);
+                append(seg, lowercase, out);
             }
         }
         if (n.flags() & FLAG_LNK) != 0 {
@@ -312,7 +324,6 @@ impl ArenaStore {
         if out.len() == 2 {
             out.push('\\');
         }
-        out
     }
 
     #[inline]
@@ -496,11 +507,8 @@ impl ArenaStore {
                 w.write_all(&k.to_le_bytes())?;
             }
 
-            // excluded_dir_keys
-            w.write_all(&(self.excluded_dir_keys.len() as u32).to_le_bytes())?;
-            for &k in &self.excluded_dir_keys {
-                w.write_all(&k.to_le_bytes())?;
-            }
+            // 兼容 v3 快照格式占位：白名单 `dir_frn_to_idx` 已天然拦截全部排除子树，此处恒写 0（节省 ~9.5 MB 内存与 ~4 MB 磁盘）
+            w.write_all(&0u32.to_le_bytes())?;
 
             // nodes (24B repr(C) POD bulk write)
             w.write_all(&(self.nodes.len() as u32).to_le_bytes())?;
@@ -676,14 +684,13 @@ impl ArenaStore {
             allowed_root_keys.insert(read_u64(&mut r)?);
         }
 
-        // excluded_dir_keys
+        // 兼容旧 v3 快照中的废弃 excluded_dir_keys 段：直接按字节跳过，0 堆分配
         let excl_len = read_u32(&mut r)? as usize;
         if excl_len > 5_000_000 {
             return None;
         }
-        let mut excluded_dir_keys = HashSet::with_capacity(excl_len);
-        for _ in 0..excl_len {
-            excluded_dir_keys.insert(read_u64(&mut r)?);
+        if excl_len > 0 {
+            r.seek_relative((excl_len as i64) * 8).ok()?;
         }
 
         // nodes
@@ -885,7 +892,6 @@ impl ArenaStore {
             vol_file_frns,
             live_file_frn_map,
             allowed_root_keys,
-            excluded_dir_keys,
             vol_cursors,
             scope_hash,
             vol_scope_hashes,
@@ -916,7 +922,7 @@ fn read_i64(r: &mut impl Read) -> Option<i64> {
     Some(i64::from_le_bytes(b))
 }
 
-fn trim_working_set() {
+pub fn trim_working_set() {
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
@@ -1088,8 +1094,7 @@ fn make_frn_key(vol: u8, rec_num: u64) -> u64 {
 }
 
 #[inline]
-fn to_lower_into(src: &str, dst: &mut String) {
-    dst.clear();
+fn push_lower_into(src: &str, dst: &mut String) {
     if src.is_ascii() {
         dst.reserve(src.len());
         // SAFETY: 仅把 ASCII A-Z 映射为 a-z，必然保持合法 UTF-8
@@ -1108,6 +1113,12 @@ fn to_lower_into(src: &str, dst: &mut String) {
             }
         }
     }
+}
+
+#[inline]
+fn to_lower_into(src: &str, dst: &mut String) {
+    dst.clear();
+    push_lower_into(src, dst);
 }
 
 #[inline]
@@ -1634,6 +1645,7 @@ impl FileIndex {
                         }
                         backend_ref.store(IndexBackend::NtfsMft as u8, Ordering::SeqCst);
                         scanning_ref.store(false, Ordering::SeqCst);
+                        trim_working_set();
                         notify_index_updated(&event_tx_ref);
                         resumed_cursors = Some(cursors);
                     }
@@ -1835,12 +1847,26 @@ impl FileIndex {
         }
     }
 
-    /// 毫秒级混合检索（24B 缓存友好节点 + u64 位掩码 1ns 预筛 + 零堆分配小写缓冲 + memchr SIMD + 4 线程 Top-K）
+    /// 毫秒级混合检索（测试便捷入口，底层复用 `search_with_frecency`）
+    #[cfg(test)]
     pub fn search(
         &self,
         query: &str,
         cfg: &AppConfig,
         recent: &RecentStore,
+        folders_only: bool,
+        limit: usize,
+    ) -> Vec<SearchResult> {
+        self.search_with_frecency(query, cfg, recent, None, folders_only, limit)
+    }
+
+    /// 带搜索习惯学习（Frecency）与精准过滤语法（`*.pdf` / `ext:dxf,dwg` / `dir:` / `file:` / `路径\`）的毫秒级检索
+    pub fn search_with_frecency(
+        &self,
+        query: &str,
+        cfg: &AppConfig,
+        recent: &RecentStore,
+        frecency: Option<&FrecencyStore>,
         folders_only: bool,
         limit: usize,
     ) -> Vec<SearchResult> {
@@ -1900,10 +1926,19 @@ impl FileIndex {
             return results;
         }
 
-        let clean_full_chars = clean_query_to_chars(&q);
+        let parsed = parse_search_query(&q);
+        let want_dirs_only = folders_only || parsed.dir_only;
+        let want_files_only = parsed.file_only || !parsed.ext_filters.is_empty();
+        if want_dirs_only && want_files_only {
+            return Vec::new();
+        }
+
+        let text_q = parsed.text_query.as_str();
+        let has_text_tokens = !text_q.is_empty();
+        let clean_full_chars = clean_query_to_chars(text_q);
         let full_q_mask = compute_query_mask(&clean_full_chars);
 
-        let clean_tokens: Vec<(String, Vec<char>, u64)> = q
+        let clean_tokens: Vec<(String, Vec<char>, u64)> = text_q
             .split_whitespace()
             .filter_map(|raw_tk| {
                 let tk_clean: String = raw_tk
@@ -1923,30 +1958,51 @@ impl FileIndex {
             })
             .collect();
 
-        // 1. 匹配固定快捷方式（最高权重）
+        let frecency_bonuses = frecency.map(|f| f.build_bonus_map(&q)).unwrap_or_default();
+        let ext_filters = &parsed.ext_filters;
+        let path_filters = &parsed.path_filters;
+
+        // 1. 匹配固定快捷方式（最高权重，受过滤语法约束）
         for sc in &cfg.shortcuts {
             let kind = sc.resolved_kind();
-            if folders_only && kind != ShortcutKind::Folder {
+            let is_dir = kind == ShortcutKind::Folder;
+            let path_low = sc.target.to_lowercase();
+            if !matches_entry_filters(
+                is_dir,
+                &sc.target,
+                &path_low,
+                want_dirs_only,
+                want_files_only,
+                ext_filters,
+                path_filters,
+            ) {
                 continue;
             }
-            let name_low = sc.name.to_lowercase();
-            let path_low = sc.target.to_lowercase();
-            let alias_low = sc.alias.as_deref().unwrap_or("").to_lowercase();
-            let py_enc = if has_non_ascii(&sc.name) {
-                encode_pinyin(&sc.name)
+
+            let base_opt = if has_text_tokens {
+                let name_low = sc.name.to_lowercase();
+                let alias_low = sc.alias.as_deref().unwrap_or("").to_lowercase();
+                let py_enc = if has_non_ascii(&sc.name) {
+                    encode_pinyin(&sc.name)
+                } else {
+                    String::new()
+                };
+                score_with_path(
+                    &clean_full_chars,
+                    &clean_tokens,
+                    &sc.name,
+                    &name_low,
+                    &path_low,
+                    &py_enc,
+                    &alias_low,
+                )
             } else {
-                String::new()
+                Some(1200)
             };
 
-            if let Some(base_score) = score_with_path(
-                &clean_full_chars,
-                &clean_tokens,
-                &name_low,
-                &path_low,
-                &py_enc,
-                &alias_low,
-            ) {
+            if let Some(base_score) = base_opt {
                 let norm = path_low.trim_end_matches('\\').to_string();
+                let f_bonus = frecency_bonuses.get(&norm).copied().unwrap_or(0);
                 if seen_targets.insert(norm) {
                     results.push(SearchResult {
                         name: sc.name.clone(),
@@ -1954,7 +2010,7 @@ impl FileIndex {
                         kind,
                         group: sc.group.clone(),
                         source: ResultSource::Shortcut,
-                        score: base_score + 5000,
+                        score: base_score + 5000 + f_bonus,
                     });
                 }
             }
@@ -1964,7 +2020,16 @@ impl FileIndex {
         for rp in &recent.paths {
             let p = Path::new(rp);
             let is_dir = looks_like_dir_fast(p);
-            if folders_only && !is_dir {
+            let path_low = rp.to_lowercase();
+            if !matches_entry_filters(
+                is_dir,
+                rp,
+                &path_low,
+                want_dirs_only,
+                want_files_only,
+                ext_filters,
+                path_filters,
+            ) {
                 continue;
             }
             let name = p
@@ -1972,22 +2037,28 @@ impl FileIndex {
                 .map(|n| n.to_string_lossy().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| rp.clone());
-            let name_low = name.to_lowercase();
-            let path_low = rp.to_lowercase();
-            let py_enc = if has_non_ascii(&name) {
-                encode_pinyin(&name)
+            let base_opt = if has_text_tokens {
+                let name_low = name.to_lowercase();
+                let py_enc = if has_non_ascii(&name) {
+                    encode_pinyin(&name)
+                } else {
+                    String::new()
+                };
+                score_with_path(
+                    &clean_full_chars,
+                    &clean_tokens,
+                    &name,
+                    &name_low,
+                    &path_low,
+                    &py_enc,
+                    "",
+                )
             } else {
-                String::new()
+                Some(1100)
             };
-            if let Some(base_score) = score_with_path(
-                &clean_full_chars,
-                &clean_tokens,
-                &name_low,
-                &path_low,
-                &py_enc,
-                "",
-            ) {
+            if let Some(base_score) = base_opt {
                 let norm = path_low.trim_end_matches('\\').to_string();
+                let f_bonus = frecency_bonuses.get(&norm).copied().unwrap_or(0);
                 if seen_targets.insert(norm) {
                     results.push(SearchResult {
                         name,
@@ -1999,15 +2070,15 @@ impl FileIndex {
                         },
                         group: Some("最近".into()),
                         source: ResultSource::Recent,
-                        score: base_score + 2500,
+                        score: base_score + 2500 + f_bonus,
                     });
                 }
             }
         }
 
-        // 3. 并行 24B 紧凑节点扫描 + u64 位掩码 1ns 预筛 + 零分配小写复用缓冲 + Top-K 剪枝
+        // 3. 并行 24B 紧凑节点扫描 + 零内存后缀/类型过滤 + u64 位掩码 1ns 预筛 + 4 线程 Top-K 剪枝
         let now_mins = now_unix_mins();
-        let is_single_word = clean_tokens.len() <= 1 && !q.contains('\\');
+        let is_single_word = has_text_tokens && clean_tokens.len() <= 1 && !text_q.contains('\\');
         let single_tk_str = if clean_tokens.len() == 1 {
             Some(clean_tokens[0].0.as_str())
         } else {
@@ -2016,93 +2087,54 @@ impl FileIndex {
         let single_same = clean_tokens.len() == 1
             && clean_tokens[0].1.as_slice() == clean_full_chars.as_slice();
         let single_finder = single_tk_str.map(|s| memmem::Finder::new(s.as_bytes()));
+        let has_filters = parsed.has_filters();
 
         if let Ok(store) = self.store.read() {
-            let keep_k = (limit * 3).max(64);
-            let mut top_indices: Vec<(i32, u32)> = store
+            let keep_k = (limit * 4).max(80);
+            let mut phase1_best_base = 0i32;
+            let mut top_indices: Vec<(i32, i32, u32)> = store
                 .nodes
                 .par_iter()
                 .enumerate()
                 .fold(
                     || {
                         (
-                            Vec::<(i32, u32)>::with_capacity(keep_k * 2),
+                            Vec::<(i32, i32, u32)>::with_capacity(keep_k * 2),
                             i32::MIN,
+                            String::with_capacity(260),
                             String::with_capacity(260),
                         )
                     },
-                    |(mut buf, mut floor, mut lower_scratch), (idx_usize, node)| {
+                    |(mut buf, mut floor, mut lower_scratch, mut path_scratch), (idx_usize, node)| {
                         let flags = node.flags();
                         if (flags & FLAG_DELETED) != 0 {
-                            return (buf, floor, lower_scratch);
+                            return (buf, floor, lower_scratch, path_scratch);
                         }
-                        if folders_only && (flags & FLAG_DIR) == 0 {
-                            return (buf, floor, lower_scratch);
+                        let is_dir = (flags & FLAG_DIR) != 0;
+                        if want_dirs_only && !is_dir {
+                            return (buf, floor, lower_scratch, path_scratch);
+                        }
+                        if want_files_only && is_dir {
+                            return (buf, floor, lower_scratch, path_scratch);
+                        }
+                        let is_sys = (flags & FLAG_SYSTEM) != 0;
+                        if has_filters && is_sys && (!ext_filters.is_empty() || !path_filters.is_empty() || want_files_only) {
+                            return (buf, floor, lower_scratch, path_scratch);
                         }
 
-                        // ★ 核心 1ns 硬件位图预筛（单条 24B 紧凑节点在 L1/L2 Cache 顺序流过，99% 非候选不摸字符串！）
-                        if is_single_word {
-                            if (node.char_mask & full_q_mask) != full_q_mask {
-                                return (buf, floor, lower_scratch);
-                            }
-                        } else if !clean_tokens.is_empty()
-                            && !clean_tokens
+                        // ★ 0 内存后缀过滤：直接比对 raw_name 尾字节（~3ns），99.5% 不符后缀直接跳过！
+                        let raw_name = store.name_of(node);
+                        if !ext_filters.is_empty()
+                            && !ext_filters
                                 .iter()
-                                .any(|(_, _, m)| (node.char_mask & *m) == *m)
+                                .any(|ext| eq_ignore_ascii_ext(raw_name, ext))
                         {
-                            return (buf, floor, lower_scratch);
+                            return (buf, floor, lower_scratch, path_scratch);
                         }
 
                         let idx = idx_usize as u32;
-                        let raw_name = store.name_of(node);
-                        to_lower_into(raw_name, &mut lower_scratch);
-                        let name_low = lower_scratch.as_str();
-                        let py_enc = store.py_of(node);
-                        let alias = store.alias_of(idx);
-
-                        let base_opt = if is_single_word {
-                            score_single_token_fast(
-                                &clean_full_chars,
-                                single_tk_str.unwrap_or(&q),
-                                single_same,
-                                single_finder.as_ref(),
-                                name_low,
-                                py_enc,
-                                alias,
-                            )
-                        } else {
-                            // 多词（如 "工控 运动控制" 或 "运动控制 工控"）：先验证至少一个词命中文件名本身，再惰性拼路径！
-                            let any_name_hit = clean_tokens.iter().any(|(tk, tk_c, m)| {
-                                (node.char_mask & *m) == *m
-                                    && (name_low.contains(tk.as_str())
-                                        || (!py_enc.is_empty()
-                                            && (match_pinyin_query_chars(tk_c, name_low, py_enc)
-                                                .is_some()
-                                                || is_py_initial_subsequence(tk.as_str(), py_enc)))
-                                        || (!alias.is_empty() && alias.contains(tk.as_str())))
-                            });
-                            if !any_name_hit {
-                                None
-                            } else {
-                                let full_path_low = store.reconstruct_path(idx).to_lowercase();
-                                score_with_path(
-                                    &clean_full_chars,
-                                    &clean_tokens,
-                                    name_low,
-                                    &full_path_low,
-                                    py_enc,
-                                    alias,
-                                )
-                            }
-                        };
-
-                        let Some(s) = base_opt else {
-                            return (buf, floor, lower_scratch);
-                        };
-
-                        let is_sys = (flags & FLAG_SYSTEM) != 0;
+                        let mtime_mins = store.mtimes.get(idx_usize).copied().unwrap_or(0);
                         let is_app = (flags & FLAG_APP) != 0;
-                        let is_dir = (flags & FLAG_DIR) != 0;
                         let bonus = if is_sys {
                             1450
                         } else if is_app {
@@ -2112,8 +2144,6 @@ impl FileIndex {
                         } else {
                             0
                         };
-
-                        let mtime_mins = store.mtimes.get(idx_usize).copied().unwrap_or(0);
                         let recency_bonus = if !is_sys && mtime_mins > 0 && now_mins > mtime_mins {
                             let age_hours = (now_mins - mtime_mins) / 60;
                             if age_hours < 24 {
@@ -2129,19 +2159,141 @@ impl FileIndex {
                             0
                         };
 
+                        let base_opt = if has_text_tokens {
+                            // ★ 核心 1ns 硬件位图预筛（单条 24B 紧凑节点在 L1/L2 Cache 顺序流过，99% 非候选不摸字符串！）
+                            if is_single_word {
+                                if (node.char_mask & full_q_mask) != full_q_mask {
+                                    return (buf, floor, lower_scratch, path_scratch);
+                                }
+                            } else if !clean_tokens.is_empty()
+                                && !clean_tokens
+                                    .iter()
+                                    .any(|(_, _, m)| (node.char_mask & *m) == *m)
+                            {
+                                return (buf, floor, lower_scratch, path_scratch);
+                            }
+
+                            to_lower_into(raw_name, &mut lower_scratch);
+                            let name_low = lower_scratch.as_str();
+                            let py_enc = store.py_of(node);
+                            let alias = store.alias_of(idx);
+
+                            let scored = if is_single_word {
+                                score_single_token_fast(
+                                    &clean_full_chars,
+                                    single_tk_str.unwrap_or(text_q),
+                                    single_same,
+                                    single_finder.as_ref(),
+                                    raw_name,
+                                    name_low,
+                                    py_enc,
+                                    alias,
+                                )
+                            } else {
+                                // 多词（如 "工控 运动控制" 或 "运动控制 工控"）：先验证至少一个词命中文件名本身，再惰性拼路径！
+                                let any_name_hit = clean_tokens.iter().any(|(tk, tk_c, m)| {
+                                    (node.char_mask & *m) == *m
+                                        && (name_low.contains(tk.as_str())
+                                            || (!py_enc.is_empty()
+                                                && (match_pinyin_query_chars(tk_c, name_low, py_enc)
+                                                    .is_some()
+                                                    || is_py_initial_subsequence(tk.as_str(), py_enc)))
+                                            || (tk.len() >= 2
+                                                && score_fuzzy_subsequence(tk, raw_name, name_low)
+                                                    .is_some())
+                                            || (!alias.is_empty() && alias.contains(tk.as_str())))
+                                });
+                                if !any_name_hit {
+                                    None
+                                } else {
+                                    store.reconstruct_path_into(idx, true, &mut path_scratch);
+                                    if !path_filters.is_empty()
+                                        && !path_filters
+                                            .iter()
+                                            .all(|pf| path_scratch.contains(pf.as_str()))
+                                    {
+                                        None
+                                    } else {
+                                        score_with_path(
+                                            &clean_full_chars,
+                                            &clean_tokens,
+                                            raw_name,
+                                            name_low,
+                                            &path_scratch,
+                                            py_enc,
+                                            alias,
+                                        )
+                                    }
+                                }
+                            };
+
+                            // 单词 + 路径段过滤（如 `2026\ 报告`）：仅对已命中文件名的极少量候选做零分配路径校验
+                            if let Some(s) = scored {
+                                if is_single_word && !path_filters.is_empty() {
+                                    store.reconstruct_path_into(idx, true, &mut path_scratch);
+                                    if path_filters
+                                        .iter()
+                                        .all(|pf| path_scratch.contains(pf.as_str()))
+                                    {
+                                        Some(s)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    Some(s)
+                                }
+                            } else {
+                                None
+                            }
+                        } else if has_filters {
+                            // 纯过滤查询（如仅输 `*.pdf` / `dir:` / `2026\`）：先用修改时间下界 5ns 剪枝，再零分配校验路径！
+                            let day_rank = (mtime_mins / 1440).min(25_000) as i32;
+                            let prelim_base = 1000 + day_rank;
+                            if !path_filters.is_empty() {
+                                // 精确粘贴目录/文件路径有 +2000 额外加分，保留该余量后再提前剪枝
+                                if buf.len() >= keep_k && (prelim_base + bonus + recency_bonus + 2000) <= floor {
+                                    return (buf, floor, lower_scratch, path_scratch);
+                                }
+                                store.reconstruct_path_into(idx, true, &mut path_scratch);
+                                if !path_filters
+                                    .iter()
+                                    .all(|pf| path_scratch.contains(pf.as_str()))
+                                {
+                                    return (buf, floor, lower_scratch, path_scratch);
+                                }
+                                let exact_boost = if path_filters.len() == 1
+                                    && path_scratch.trim_end_matches('\\')
+                                        == path_filters[0].trim_end_matches('\\')
+                                {
+                                    2000
+                                } else {
+                                    0
+                                };
+                                Some(prelim_base + exact_boost)
+                            } else {
+                                Some(prelim_base)
+                            }
+                        } else {
+                            None
+                        };
+
+                        let Some(s) = base_opt else {
+                            return (buf, floor, lower_scratch, path_scratch);
+                        };
+
                         let total = s + bonus + recency_bonus;
                         if buf.len() < keep_k || total > floor {
-                            buf.push((total, idx));
+                            buf.push((total, s, idx));
                             if buf.len() >= keep_k * 2 {
                                 buf.select_nth_unstable_by(keep_k, |a, b| b.0.cmp(&a.0));
                                 buf.truncate(keep_k);
                                 floor = buf.iter().map(|x| x.0).min().unwrap_or(i32::MIN);
                             }
                         }
-                        (buf, floor, lower_scratch)
+                        (buf, floor, lower_scratch, path_scratch)
                     },
                 )
-                .map(|(mut buf, _, _)| {
+                .map(|(mut buf, _, _, _)| {
                     if buf.len() > keep_k {
                         buf.select_nth_unstable_by(keep_k, |a, b| b.0.cmp(&a.0));
                         buf.truncate(keep_k);
@@ -2154,43 +2306,222 @@ impl FileIndex {
                 });
 
             top_indices.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-            for (total_score, idx) in top_indices {
-                let node = &store.nodes[idx as usize];
-                let flags = node.flags();
-                let full_path = store.reconstruct_path(idx);
-                let norm = full_path.trim_end_matches('\\').to_lowercase();
-                if seen_targets.insert(norm) {
-                    let is_sys = (flags & FLAG_SYSTEM) != 0;
-                    let is_app = (flags & FLAG_APP) != 0;
-                    let is_dir = (flags & FLAG_DIR) != 0;
-                    let depth_penalty = if is_sys {
-                        0
-                    } else {
-                        (full_path.matches('\\').count() as i32) * 6
-                    };
-                    let kind = if is_sys && full_path.contains(' ') {
-                        ShortcutKind::Cmd
-                    } else if is_dir {
-                        ShortcutKind::Folder
-                    } else {
-                        ShortcutKind::App
-                    };
-                    results.push(SearchResult {
-                        name: store.name_of(node).to_string(),
-                        target: full_path,
-                        kind,
-                        group: if is_sys { Some("系统".into()) } else { None },
-                        source: if is_sys {
-                            ResultSource::SystemTool
-                        } else if !is_dir && !is_app {
-                            ResultSource::IndexedFile
-                        } else {
-                            ResultSource::Indexed
-                        },
-                        score: total_score - depth_penalty,
-                    });
-                    if results.len() >= limit * 2 {
-                        break;
+            for (total_score, raw_base, idx) in top_indices {
+                phase1_best_base = phase1_best_base.max(raw_base);
+                push_arena_hit(
+                    &store,
+                    idx,
+                    total_score,
+                    &frecency_bonuses,
+                    &mut seen_targets,
+                    &mut results,
+                );
+                if results.len() >= limit * 3 {
+                    break;
+                }
+            }
+
+            // 4. 二段式自动容错兜底（Damerau-Levenshtein 纠错 + 拼音模糊音 + 汉字错别字）：
+            //    仅当第一段没有强命中（无精确/前缀/子串/精确拼音命中，raw_base < 750）或总命中 < 5 时自动触发；
+            //    日常准确输入 0.0ms 额外开销，拼错/换位/模糊音必定触发捞回！
+            let has_strong_shortcut = results
+                .iter()
+                .any(|r| r.source == ResultSource::Shortcut && r.score >= 5750);
+            if is_single_word && !has_strong_shortcut && (results.len() < 5 || phase1_best_base < 750) {
+                if let Some(tk) = single_tk_str {
+                    let q_chars_len = tk.chars().count();
+                    if (3..=24).contains(&q_chars_len) {
+                        let max_edits: usize = if q_chars_len >= 6 { 2 } else { 1 };
+                        let is_ascii_q = tk.is_ascii();
+                        let q_chars_vec: SmallVec<[char; 24]> = tk.chars().collect();
+
+                        // 4a. 先容错扫描固定快捷方式（数量极少，几微秒）
+                        let mut py_tmp = String::with_capacity(64);
+                        for sc in &cfg.shortcuts {
+                            let kind = sc.resolved_kind();
+                            let is_dir = kind == ShortcutKind::Folder;
+                            let path_low = sc.target.to_lowercase();
+                            if !matches_entry_filters(
+                                is_dir,
+                                &sc.target,
+                                &path_low,
+                                want_dirs_only,
+                                want_files_only,
+                                ext_filters,
+                                path_filters,
+                            ) {
+                                continue;
+                            }
+                            let norm = path_low.trim_end_matches('\\').to_string();
+                            if seen_targets.contains(&norm) {
+                                continue;
+                            }
+                            let name_low = sc.name.to_lowercase();
+                            let alias_low = sc.alias.as_deref().unwrap_or("").to_lowercase();
+                            let py_enc = if has_non_ascii(&sc.name) {
+                                encode_pinyin(&sc.name)
+                            } else {
+                                String::new()
+                            };
+                            if let Some(ts) = score_typo_rescue(
+                                tk,
+                                &q_chars_vec,
+                                is_ascii_q,
+                                &sc.name,
+                                &name_low,
+                                &py_enc,
+                                &alias_low,
+                                max_edits,
+                                &mut py_tmp,
+                            ) {
+                                let f_bonus = frecency_bonuses.get(&norm).copied().unwrap_or(0);
+                                if seen_targets.insert(norm) {
+                                    results.push(SearchResult {
+                                        name: sc.name.clone(),
+                                        target: sc.target.clone(),
+                                        kind,
+                                        group: sc.group.clone(),
+                                        source: ResultSource::Shortcut,
+                                        score: ts + 3000 + f_bonus,
+                                    });
+                                }
+                            }
+                        }
+
+                        // 4b. 并行位图松弛 POPCNT 预筛 + 零堆分配栈上 OSA 容错扫描全盘索引
+                        let rescue_k = limit.min(24);
+                        let mut rescue_hits: Vec<(i32, u32)> = store
+                            .nodes
+                            .par_iter()
+                            .enumerate()
+                            .fold(
+                                || {
+                                    (
+                                        Vec::<(i32, u32)>::with_capacity(rescue_k * 2),
+                                        i32::MIN,
+                                        String::with_capacity(260),
+                                        String::with_capacity(260),
+                                        String::with_capacity(128),
+                                    )
+                                },
+                                |(mut buf, mut floor, mut lower_scratch, mut path_scratch, mut py_scratch),
+                                 (idx_usize, node)| {
+                                    let flags = node.flags();
+                                    if (flags & FLAG_DELETED) != 0 {
+                                        return (buf, floor, lower_scratch, path_scratch, py_scratch);
+                                    }
+                                    let is_dir = (flags & FLAG_DIR) != 0;
+                                    if (want_dirs_only && !is_dir) || (want_files_only && is_dir) {
+                                        return (buf, floor, lower_scratch, path_scratch, py_scratch);
+                                    }
+                                    let is_sys = (flags & FLAG_SYSTEM) != 0;
+                                    if has_filters
+                                        && is_sys
+                                        && (!ext_filters.is_empty()
+                                            || !path_filters.is_empty()
+                                            || want_files_only)
+                                    {
+                                        return (buf, floor, lower_scratch, path_scratch, py_scratch);
+                                    }
+                                    // ★ 2 条 CPU 指令（ANDN + POPCNT）剪掉 96%+ 无关节点！
+                                    if is_ascii_q {
+                                        if (full_q_mask & !node.char_mask).count_ones()
+                                            > max_edits as u32
+                                        {
+                                            return (buf, floor, lower_scratch, path_scratch, py_scratch);
+                                        }
+                                    } else if (node.char_mask & MASK_HAS_CJK) == 0 {
+                                        return (buf, floor, lower_scratch, path_scratch, py_scratch);
+                                    }
+
+                                    let raw_name = store.name_of(node);
+                                    if !ext_filters.is_empty()
+                                        && !ext_filters
+                                            .iter()
+                                            .any(|ext| eq_ignore_ascii_ext(raw_name, ext))
+                                    {
+                                        return (buf, floor, lower_scratch, path_scratch, py_scratch);
+                                    }
+
+                                    to_lower_into(raw_name, &mut lower_scratch);
+                                    let idx = idx_usize as u32;
+                                    let py_enc = store.py_of(node);
+                                    let alias = store.alias_of(idx);
+
+                                    let Some(ts) = score_typo_rescue(
+                                        tk,
+                                        &q_chars_vec,
+                                        is_ascii_q,
+                                        raw_name,
+                                        &lower_scratch,
+                                        py_enc,
+                                        alias,
+                                        max_edits,
+                                        &mut py_scratch,
+                                    ) else {
+                                        return (buf, floor, lower_scratch, path_scratch, py_scratch);
+                                    };
+
+                                    if !path_filters.is_empty() {
+                                        store.reconstruct_path_into(idx, true, &mut path_scratch);
+                                        if !path_filters
+                                            .iter()
+                                            .all(|pf| path_scratch.contains(pf.as_str()))
+                                        {
+                                            return (buf, floor, lower_scratch, path_scratch, py_scratch);
+                                        }
+                                    }
+
+                                    let is_app = (flags & FLAG_APP) != 0;
+                                    let bonus = if is_sys {
+                                        1200
+                                    } else if is_app {
+                                        780
+                                    } else if is_dir {
+                                        580
+                                    } else {
+                                        0
+                                    };
+                                    let total = ts + bonus;
+                                    if buf.len() < rescue_k || total > floor {
+                                        buf.push((total, idx));
+                                        if buf.len() >= rescue_k * 2 {
+                                            buf.select_nth_unstable_by(rescue_k, |a, b| {
+                                                b.0.cmp(&a.0)
+                                            });
+                                            buf.truncate(rescue_k);
+                                            floor = buf.iter().map(|x| x.0).min().unwrap_or(i32::MIN);
+                                        }
+                                    }
+                                    (buf, floor, lower_scratch, path_scratch, py_scratch)
+                                },
+                            )
+                            .map(|(mut buf, _, _, _, _)| {
+                                if buf.len() > rescue_k {
+                                    buf.select_nth_unstable_by(rescue_k, |a, b| b.0.cmp(&a.0));
+                                    buf.truncate(rescue_k);
+                                }
+                                buf
+                            })
+                            .reduce(Vec::new, |mut a, mut b| {
+                                a.append(&mut b);
+                                a
+                            });
+
+                        rescue_hits.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                        for (total_score, idx) in rescue_hits {
+                            push_arena_hit(
+                                &store,
+                                idx,
+                                total_score,
+                                &frecency_bonuses,
+                                &mut seen_targets,
+                                &mut results,
+                            );
+                            if results.len() >= limit * 2 {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -2202,21 +2533,169 @@ impl FileIndex {
     }
 }
 
-#[inline]
-fn now_unix_mins() -> u32 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_secs() / 60) as u32)
-        .unwrap_or(0)
+fn push_arena_hit(
+    store: &ArenaStore,
+    idx: u32,
+    total_score: i32,
+    frecency_bonuses: &HashMap<String, i32>,
+    seen_targets: &mut HashSet<String>,
+    results: &mut Vec<SearchResult>,
+) {
+    let node = &store.nodes[idx as usize];
+    let flags = node.flags();
+    let full_path = store.reconstruct_path(idx);
+    let norm = full_path.trim_end_matches('\\').to_lowercase();
+    let f_bonus = frecency_bonuses.get(&norm).copied().unwrap_or(0);
+    if seen_targets.insert(norm) {
+        let is_sys = (flags & FLAG_SYSTEM) != 0;
+        let is_app = (flags & FLAG_APP) != 0;
+        let is_dir = (flags & FLAG_DIR) != 0;
+        let depth_penalty = if is_sys {
+            0
+        } else {
+            ((full_path.matches('\\').count() as i32) * 3).min(24)
+        };
+        let kind = if is_sys && full_path.contains(' ') {
+            ShortcutKind::Cmd
+        } else if is_dir {
+            ShortcutKind::Folder
+        } else {
+            ShortcutKind::App
+        };
+        results.push(SearchResult {
+            name: store.name_of(node).to_string(),
+            target: full_path,
+            kind,
+            group: if is_sys { Some("系统".into()) } else { None },
+            source: if is_sys {
+                ResultSource::SystemTool
+            } else if !is_dir && !is_app {
+                ResultSource::IndexedFile
+            } else {
+                ResultSource::Indexed
+            },
+            score: total_score - depth_penalty + f_bonus,
+        });
+    }
 }
 
-/// 单词极速评分（零堆分配、memchr SIMD 子串、纯 ASCII 跳过拼音引擎）
 #[inline]
+fn matches_entry_filters(
+    is_dir: bool,
+    raw_target: &str,
+    path_low: &str,
+    want_dirs_only: bool,
+    want_files_only: bool,
+    ext_filters: &[String],
+    path_filters: &[String],
+) -> bool {
+    !(want_dirs_only && !is_dir)
+        && !(want_files_only && is_dir)
+        && (ext_filters.is_empty()
+            || ext_filters
+                .iter()
+                .any(|ext| eq_ignore_ascii_ext(raw_target, ext)))
+        && (path_filters.is_empty() || path_filters.iter().all(|pf| path_low.contains(pf.as_str())))
+}
+
+struct ParsedQuery {
+    ext_filters: SmallVec<[String; 4]>,
+    path_filters: SmallVec<[String; 4]>,
+    dir_only: bool,
+    file_only: bool,
+    text_query: String,
+}
+
+impl ParsedQuery {
+    #[inline]
+    fn has_filters(&self) -> bool {
+        !self.ext_filters.is_empty() || !self.path_filters.is_empty() || self.dir_only || self.file_only
+    }
+}
+
+/// 轻量零开销查询语法解析器（支持 `*.pdf` / `ext:dxf,dwg`、`d:`/`dir:`/`folder:`、`f:`/`file:` 与 `路径\`）
+fn parse_search_query(raw_lower: &str) -> ParsedQuery {
+    let mut ext_filters: SmallVec<[String; 4]> = SmallVec::new();
+    let mut path_filters: SmallVec<[String; 4]> = SmallVec::new();
+    let mut dir_only = false;
+    let mut file_only = false;
+    let mut text_words: Vec<&str> = Vec::new();
+
+    for tk in raw_lower.split_whitespace() {
+        if let Some(rest) = tk.strip_prefix("*.").or_else(|| tk.strip_prefix("ext:")) {
+            for part in rest.split([',', ';', '|']) {
+                let e = part.trim().trim_start_matches(['.', '*']);
+                if !e.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    let dotted = format!(".{}", e);
+                    if !ext_filters.iter().any(|x| x == &dotted) {
+                        ext_filters.push(dotted);
+                    }
+                }
+            }
+            continue;
+        }
+        // `d:\...` / `f:\...` 保留为盘符路径过滤，其余视为类型过滤前缀
+        if let Some(rest) = tk
+            .strip_prefix("dir:")
+            .or_else(|| tk.strip_prefix("folder:"))
+            .or_else(|| {
+                tk.strip_prefix("d:")
+                    .filter(|r| !r.starts_with(['\\', '/']))
+            })
+        {
+            dir_only = true;
+            if !rest.is_empty() {
+                text_words.push(rest);
+            }
+            continue;
+        }
+        if let Some(rest) = tk
+            .strip_prefix("file:")
+            .or_else(|| {
+                tk.strip_prefix("f:")
+                    .filter(|r| !r.starts_with(['\\', '/']))
+            })
+        {
+            file_only = true;
+            if !rest.is_empty() {
+                text_words.push(rest);
+            }
+            continue;
+        }
+        if tk.contains('\\') {
+            let b = tk.as_bytes();
+            let norm_pf =
+                if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+                    tk.to_string()
+                } else {
+                    tk.trim_end_matches('\\').to_string()
+                };
+            if !norm_pf.is_empty() && !path_filters.iter().any(|x| x == &norm_pf) {
+                path_filters.push(norm_pf);
+            }
+            continue;
+        }
+        text_words.push(tk);
+    }
+
+    ParsedQuery {
+        ext_filters,
+        path_filters,
+        dir_only,
+        file_only,
+        text_query: text_words.join(" "),
+    }
+}
+
+/// 单词极速评分（零堆分配、memchr SIMD 子串、词边界感知模糊匹配、纯 ASCII 跳过拼音引擎）
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn score_single_token_fast(
     clean_full_chars: &[char],
     tk: &str,
     single_same: bool,
     finder: Option<&memmem::Finder<'_>>,
+    raw_name: &str,
     name: &str,
     py_encoded: &str,
     alias: &str,
@@ -2250,9 +2729,9 @@ fn score_single_token_fast(
     ) {
         Some(850)
     } else if !py_encoded.is_empty() && is_py_initial_subsequence(tk, py_encoded) {
-        Some(420)
-    } else if py_encoded.is_empty() && tk.len() >= 2 && is_subsequence(tk, name) {
-        Some(390)
+        Some(430)
+    } else if tk.len() >= 2 {
+        score_fuzzy_subsequence(tk, raw_name, name)
     } else {
         None
     };
@@ -2269,6 +2748,7 @@ fn score_single_token_fast(
 fn score_with_path(
     clean_full_chars: &[char],
     clean_tokens: &[(String, Vec<char>, u64)],
+    raw_name: &str,
     name: &str,
     path: &str,
     py_encoded: &str,
@@ -2306,9 +2786,13 @@ fn score_with_path(
         } else if path.contains(tk) {
             320
         } else if !py_encoded.is_empty() && is_py_initial_subsequence(tk, py_encoded) {
-            420
-        } else if py_encoded.is_empty() && tk.len() >= 2 && is_subsequence(tk, name) {
-            390
+            430
+        } else if let Some(fs) = if tk.len() >= 2 {
+            score_fuzzy_subsequence(tk, raw_name, name)
+        } else {
+            None
+        } {
+            fs
         } else {
             token_total = None;
             break;
@@ -2328,17 +2812,591 @@ fn score_with_path(
     Some(best - (name.chars().count() as i32).min(60))
 }
 
-fn is_subsequence(needle: &str, haystack: &str) -> bool {
-    if needle.len() < 2 {
-        return false;
+#[inline]
+fn is_word_boundary_byte(raw: &[u8], i: usize) -> bool {
+    if i == 0 {
+        return true;
     }
-    let mut h_iter = haystack.chars();
-    for nc in needle.chars() {
-        if !h_iter.any(|hc| hc == nc) {
-            return false;
+    let prev = raw[i - 1];
+    let cur = raw[i];
+    matches!(prev, b' ' | b'_' | b'-' | b'.' | b'\\' | b'/' | b'(' | b'[')
+        || (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+        || (prev.is_ascii_digit() != cur.is_ascii_digit()
+            && prev.is_ascii_alphanumeric()
+            && cur.is_ascii_alphanumeric())
+}
+
+/// 词边界 + 连续命中感知的零堆分配模糊子序列评分（支持纯英文与中英混合文件名，如 `qj`→`QuickJump`、`307dpa`→`DJ-307DSP_粗修.dpa`）
+fn score_fuzzy_subsequence(needle: &str, raw_name: &str, name_low: &str) -> Option<i32> {
+    if needle.is_ascii() {
+        let nb = needle.as_bytes();
+        if nb.len() < 2 || nb.len() > 32 {
+            return None;
+        }
+        let hb = name_low.as_bytes();
+        let rb = raw_name.as_bytes();
+        let same_len = rb.len() == hb.len();
+        let scan_len = hb.len().min(160);
+        if scan_len < nb.len() {
+            return None;
+        }
+
+        // 最多从前 5 个首字符出现位（优先词边界位）尝试匹配并取最高分，避免被前段散落字母误吸
+        let first = nb[0];
+        let mut best: Option<i32> = None;
+        let mut starts_tried = 0usize;
+        let mut pos = 0usize;
+        while pos + nb.len() <= scan_len && starts_tried < 5 {
+            if hb[pos] != first {
+                pos += 1;
+                continue;
+            }
+            let is_start_boundary = if same_len {
+                is_word_boundary_byte(rb, pos)
+            } else {
+                is_word_boundary_byte(hb, pos)
+            };
+            if starts_tried > 0 && !is_start_boundary {
+                pos += 1;
+                continue;
+            }
+            starts_tried += 1;
+
+            let mut score = 340i32;
+            let mut boundary_hits = 0usize;
+            let mut consec_hits = 0usize;
+            if pos == 0 {
+                score += 65;
+                boundary_hits += 1;
+            } else if is_start_boundary {
+                score += 45;
+                boundary_hits += 1;
+            }
+            let mut prev = pos;
+            let mut cursor = pos + 1;
+            let mut ok = true;
+            for &ch in &nb[1..] {
+                let mut found = None;
+                let mut j = cursor;
+                while j < scan_len {
+                    if hb[j] == ch {
+                        found = Some(j);
+                        // 若后续不远有词边界命中，优先跳到词边界（如 `qj` 命中 `QuickJump` 的 `J`）
+                        if j > prev + 1 {
+                            let mut k = j;
+                            let look_end = (j + 16).min(scan_len);
+                            while k < look_end {
+                                if hb[k] == ch
+                                    && (if same_len {
+                                        is_word_boundary_byte(rb, k)
+                                    } else {
+                                        is_word_boundary_byte(hb, k)
+                                    })
+                                {
+                                    found = Some(k);
+                                    break;
+                                }
+                                k += 1;
+                            }
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                let Some(hit) = found else {
+                    ok = false;
+                    break;
+                };
+                if hit == prev + 1 {
+                    score += 36;
+                    consec_hits += 1;
+                } else {
+                    let bd = if same_len {
+                        is_word_boundary_byte(rb, hit)
+                    } else {
+                        is_word_boundary_byte(hb, hit)
+                    };
+                    if bd {
+                        score += 48;
+                        boundary_hits += 1;
+                    }
+                    score -= ((hit - prev - 1).min(10) as i32) * 3;
+                }
+                prev = hit;
+                cursor = hit + 1;
+            }
+            if ok {
+                // 紧密度硬闸门：防止 6 个字母零散分布在 80 字英文长句里制造伪模糊噪声
+                let span = prev + 1 - pos;
+                let max_span = (nb.len() * 3 + 8).min(36);
+                let tight_enough = span <= max_span
+                    && (nb.len() < 4 || consec_hits >= 1 || boundary_hits >= 2);
+                if tight_enough {
+                    let span_extra = span.saturating_sub(nb.len());
+                    score -= (span_extra.min(24) as i32) * 3;
+                    best = Some(best.map_or(score, |b| b.max(score)));
+                }
+            }
+            pos += 1;
+        }
+        best
+    } else {
+        let mut h_iter = name_low.chars();
+        let mut first_hit = true;
+        let mut matched = 0i32;
+        for nc in needle.chars() {
+            let mut skipped = 0i32;
+            let mut found = false;
+            for hc in h_iter.by_ref() {
+                if hc == nc {
+                    found = true;
+                    break;
+                }
+                skipped += 1;
+            }
+            if !found {
+                return None;
+            }
+            if !first_hit && skipped == 0 {
+                matched += 35;
+            }
+            first_hit = false;
+        }
+        Some(350 + matched.min(180))
+    }
+}
+
+/// 零堆分配栈上受限 Damerau-Levenshtein (OSA) 距离（泛型支持 ASCII `u8` 与 Unicode `char`）：
+/// 相邻字符换位（如 `listray`↔`listary`）仅算 1 次编辑；`prefix_mode = true` 时匹配任意合理前缀。
+#[inline]
+fn bounded_osa<T: Copy + PartialEq>(
+    q: &[T],
+    cand: &[T],
+    max_dist: usize,
+    prefix_mode: bool,
+) -> Option<usize> {
+    let m = q.len();
+    if m == 0 || m > 26 {
+        return None;
+    }
+    let n = if prefix_mode {
+        cand.len().min(m + max_dist)
+    } else {
+        cand.len()
+    };
+    if n == 0 || n > 30 {
+        return None;
+    }
+    if !prefix_mode && m.abs_diff(n) > max_dist {
+        return None;
+    }
+    if prefix_mode && n + max_dist < m {
+        return None;
+    }
+
+    let mut prev2 = [0u8; 32];
+    let mut prev1 = [0u8; 32];
+    let mut curr = [0u8; 32];
+    for j in 0..=n {
+        prev1[j] = j as u8;
+    }
+
+    let cap = (max_dist + 1) as u8;
+    for i in 1..=m {
+        curr[0] = i as u8;
+        let mut row_min = curr[0];
+        let qi = q[i - 1];
+        for j in 1..=n {
+            let cost = u8::from(qi != cand[j - 1]);
+            let mut val = prev1[j]
+                .saturating_add(1)
+                .min(curr[j - 1].saturating_add(1))
+                .min(prev1[j - 1].saturating_add(cost));
+            if i > 1 && j > 1 && qi == cand[j - 2] && q[i - 2] == cand[j - 1] {
+                val = val.min(prev2[j - 2].saturating_add(1));
+            }
+            curr[j] = val.min(cap);
+            if curr[j] < row_min {
+                row_min = curr[j];
+            }
+        }
+        if row_min as usize > max_dist {
+            return None;
+        }
+        prev2[..=n].copy_from_slice(&prev1[..=n]);
+        prev1[..=n].copy_from_slice(&curr[..=n]);
+    }
+
+    if prefix_mode {
+        let start_j = m.saturating_sub(max_dist).max(2);
+        let best = prev1[start_j..=n].iter().copied().min().unwrap_or(cap);
+        ((best as usize) <= max_dist).then_some(best as usize)
+    } else {
+        ((prev1[n] as usize) <= max_dist).then_some(prev1[n] as usize)
+    }
+}
+
+/// 遍历文件名中的分隔符与驼峰词段（含缩写接单词，如 `DIADesigner` → `Designer`），回调返回 `false` 提前结束。
+fn for_each_ascii_word_segment(
+    raw_name: &str,
+    name_low: &str,
+    max_segs: usize,
+    mut f: impl FnMut(usize, usize) -> bool,
+) {
+    let nb = name_low.as_bytes();
+    let rb = raw_name.as_bytes();
+    let same_len = rb.len() == nb.len();
+    let mut segs = 0usize;
+    let mut i = 0usize;
+    while i < nb.len() && segs < max_segs {
+        if !nb[i].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let is_acronym_word = same_len
+            && i >= 2
+            && rb[i - 2].is_ascii_uppercase()
+            && rb[i - 1].is_ascii_uppercase()
+            && rb[i].is_ascii_lowercase();
+        let is_start = if i == 0 {
+            true
+        } else if same_len {
+            !rb[i - 1].is_ascii_alphanumeric()
+                || (rb[i - 1].is_ascii_lowercase() && rb[i].is_ascii_uppercase())
+                || is_acronym_word
+        } else {
+            !nb[i - 1].is_ascii_alphanumeric()
+        };
+        if is_start {
+            let seg_start = if is_acronym_word { i - 1 } else { i };
+            let mut end = seg_start;
+            while end < nb.len() && nb[end].is_ascii_alphanumeric() {
+                end += 1;
+            }
+            if end - seg_start >= 3 {
+                segs += 1;
+                if !f(seg_start, end) {
+                    return;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+/// 二段式容错评分器：同时覆盖文件名词段/驼峰段、系统别名、拼音拼错（`zhnegma`/`zengma`）与汉字错字（`折湾机`）
+#[allow(clippy::too_many_arguments)]
+fn score_typo_rescue(
+    tk: &str,
+    q_chars: &[char],
+    is_ascii_q: bool,
+    raw_name: &str,
+    name_low: &str,
+    py_encoded: &str,
+    alias: &str,
+    max_edits: usize,
+    py_scratch: &mut String,
+) -> Option<i32> {
+    let mut best: Option<i32> = None;
+    let mut offer = |dist: usize, full_word: bool| {
+        let base = match (dist, full_word) {
+            (0, _) => 720,
+            (1, true) => 660,
+            (1, false) => 560,
+            (_, true) => 380,
+            (_, false) => 300,
+        };
+        best = Some(best.map_or(base, |b| b.max(base)));
+    };
+
+    if is_ascii_q {
+        let qb = tk.as_bytes();
+        // 1. 别名容错（如 `calclator` → `计算器`，`netwrok` → `网络连接`）
+        if !alias.is_empty() {
+            for word in alias.split_whitespace() {
+                if word.is_ascii() && word.len() >= 3 {
+                    if let Some(d) = bounded_osa(qb, word.as_bytes(), max_edits, false) {
+                        offer(d, true);
+                    } else if word.len() > qb.len() {
+                        if let Some(d) = bounded_osa(qb, word.as_bytes(), max_edits, true) {
+                            offer(d, false);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. 文件名主体 + 分隔符/驼峰词段容错（如 `listray`→`Listary`、`chorme`→`Chrome`、`desagn`→`DIADesigner`）
+        let stem = match name_low.rfind('.') {
+            Some(dot) if dot >= 2 && name_low.len() - dot <= 8 => &name_low[..dot],
+            _ => name_low,
+        };
+        if stem.is_ascii() && stem.len() >= 3 {
+            if let Some(d) = bounded_osa(qb, stem.as_bytes(), max_edits, false) {
+                offer(d, true);
+            } else if stem.len() > qb.len() {
+                if let Some(d) = bounded_osa(qb, stem.as_bytes(), max_edits, true) {
+                    offer(d, false);
+                }
+            }
+        }
+
+        let nb = name_low.as_bytes();
+        for_each_ascii_word_segment(raw_name, name_low, 6, |seg_start, end| {
+            let slice = &nb[seg_start..end];
+            if let Some(d) = bounded_osa(qb, slice, max_edits, false) {
+                offer(d, true);
+            } else if slice.len() > qb.len() {
+                if let Some(d) = bounded_osa(qb, slice, max_edits, true) {
+                    offer(d, false);
+                }
+            }
+            true
+        });
+
+        // 3. 拼音串容错（零堆分配复用 `py_scratch`：捕获 `zhnegma`/`zengma`→`正马立绕`、`zhewanji`→`折弯机`）
+        if !py_encoded.is_empty() && qb.len() >= 4 {
+            py_scratch.clear();
+            let mut slot_starts: SmallVec<[usize; 12]> = SmallVec::new();
+            for slot in py_encoded.split('|').take(12) {
+                let primary = slot.split('/').next().unwrap_or("");
+                if !primary.is_empty() {
+                    slot_starts.push(py_scratch.len());
+                    py_scratch.push_str(primary);
+                }
+            }
+            let pyb = py_scratch.as_bytes();
+            for &st in slot_starts.iter().take(6) {
+                let tail = &pyb[st..];
+                if tail.len() + max_edits < qb.len() {
+                    break;
+                }
+                if let Some(d) = bounded_osa(qb, tail, max_edits, true) {
+                    offer(d, st == 0 && tail.len().abs_diff(qb.len()) <= max_edits);
+                    if d <= 1 {
+                        break;
+                    }
+                }
+            }
+        }
+    } else if q_chars.len() >= 3 {
+        // 汉字错别字容错（如 `折湾机` → `折弯机`）：先极速校验至少重合 n-1 个字符再跑栈上 OSA
+        let need_hits = q_chars.len() - 1;
+        let mut hit_cnt = 0usize;
+        for &qc in q_chars {
+            if name_low.contains(qc) {
+                hit_cnt += 1;
+            }
+        }
+        if hit_cnt >= need_hits {
+            let name_chars: SmallVec<[char; 48]> = name_low.chars().take(48).collect();
+            for start in 0..name_chars.len() {
+                if name_chars.len() - start + 1 < q_chars.len() {
+                    break;
+                }
+                if let Some(d) = bounded_osa(q_chars, &name_chars[start..], 1, true) {
+                    offer(d, start == 0);
+                    break;
+                }
+            }
         }
     }
-    true
+
+    best.map(|s| s - (name_low.chars().count() as i32).min(60))
+}
+
+/// 计算结果行文件名的高亮字节区间（仅对可见 ~10~50 行调用，0 检索耗时；覆盖子串、拼音汉字、词边界模糊与容错命中）
+pub fn compute_match_highlights(name: &str, raw_query: &str) -> Vec<std::ops::Range<usize>> {
+    let q_low = raw_query.trim().to_lowercase();
+    if name.is_empty() || q_low.is_empty() {
+        return Vec::new();
+    }
+    let parsed = parse_search_query(&q_low);
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+
+    // 1. 高亮命中的后缀过滤（如 `*.pdf` 高亮 `.pdf`）
+    for ext in &parsed.ext_filters {
+        if eq_ignore_ascii_ext(name, ext) {
+            let start = name.len() - ext.len();
+            if name.is_char_boundary(start) {
+                ranges.push(start..name.len());
+            }
+        }
+    }
+
+    // 构建 `name` 每个字符的小写映射与原字节跨度，保证任意 Unicode/CJK 切片 100% 落在字符边界！
+    let char_spans: Vec<(char, usize, usize)> = name
+        .char_indices()
+        .map(|(b_idx, ch)| {
+            let low_ch = ch.to_lowercase().next().unwrap_or(ch);
+            (low_ch, b_idx, b_idx + ch.len_utf8())
+        })
+        .collect();
+
+    let text_q = parsed.text_query.as_str();
+    if !text_q.is_empty() {
+        for raw_tk in text_q.split_whitespace() {
+            let tk_chars: Vec<char> = raw_tk
+                .chars()
+                .filter(|c| {
+                    c.is_ascii_alphanumeric()
+                        || (!c.is_ascii() && !matches!(c, '’' | '‘' | 'ʼ' | '\u{200b}'))
+                })
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if tk_chars.is_empty() {
+                continue;
+            }
+
+            // 2a. 直接连续子串命中（大小写不敏感）
+            let mut matched_token = false;
+            if tk_chars.len() <= char_spans.len() {
+                for start in 0..=(char_spans.len() - tk_chars.len()) {
+                    if (0..tk_chars.len()).all(|k| char_spans[start + k].0 == tk_chars[k]) {
+                        let bs = char_spans[start].1;
+                        let be = char_spans[start + tk_chars.len() - 1].2;
+                        ranges.push(bs..be);
+                        matched_token = true;
+                        break;
+                    }
+                }
+            }
+
+            // 2b. 中文拼音音节命中 -> 精准反标到对应汉字范围（如 `zm` 高亮「正马立绕」里的「正马」）
+            if !matched_token && has_non_ascii(name) {
+                let py_enc = encode_pinyin(name);
+                if !py_enc.is_empty() {
+                    let slots: SmallVec<[&str; 24]> = py_enc.split('|').collect();
+                    let slot_char_indices: SmallVec<[usize; 24]> = name
+                        .chars()
+                        .enumerate()
+                        .filter_map(|(ci, ch)| {
+                            if ch.to_pinyin_multi().is_some() || ch.is_ascii_alphanumeric() {
+                                Some(ci)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let orig_chars: SmallVec<[char; 24]> = slot_char_indices
+                        .iter()
+                        .map(|&ci| char_spans[ci].0)
+                        .collect();
+                    let clean_py_q = clean_query_to_chars(raw_tk);
+                    if !clean_py_q.is_empty() && slots.len() == slot_char_indices.len() {
+                        for s_start in 0..slots.len() {
+                            if let Some(cnt) = match_from_slot(
+                                &clean_py_q,
+                                0,
+                                &slots,
+                                &orig_chars,
+                                s_start,
+                                0,
+                            ) {
+                                for k in 0..cnt {
+                                    if let Some(&ci) = slot_char_indices.get(s_start + k) {
+                                        ranges.push(char_spans[ci].1..char_spans[ci].2);
+                                    }
+                                }
+                                matched_token = true;
+                                break;
+                            }
+                        }
+                        // 简拼子序列高亮（如 `zlr` 高亮「正」「立」「绕」）
+                        if !matched_token && raw_tk.is_ascii() && tk_chars.len() >= 2 {
+                            let mut ni = 0usize;
+                            let mut picks: SmallVec<[usize; 12]> = SmallVec::new();
+                            for (si, slot) in slots.iter().enumerate() {
+                                let target_b = tk_chars[ni] as u8;
+                                if slot
+                                    .split('/')
+                                    .any(|alt| alt.as_bytes().first().copied() == Some(target_b))
+                                {
+                                    picks.push(si);
+                                    ni += 1;
+                                    if ni == tk_chars.len() {
+                                        break;
+                                    }
+                                }
+                            }
+                            if ni == tk_chars.len() {
+                                for si in picks {
+                                    let ci = slot_char_indices[si];
+                                    ranges.push(char_spans[ci].1..char_spans[ci].2);
+                                }
+                                matched_token = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2c. 模糊子序列高亮（如 `307dpa` 高亮 `307` 与 `dpa`）
+            if !matched_token && tk_chars.len() >= 2 {
+                let mut hi = 0usize;
+                let mut picks: SmallVec<[usize; 24]> = SmallVec::new();
+                for &qc in &tk_chars {
+                    let mut found = None;
+                    for (ci, &(hc, _, _)) in char_spans.iter().enumerate().skip(hi) {
+                        if hc == qc {
+                            found = Some(ci);
+                            break;
+                        }
+                    }
+                    if let Some(ci) = found {
+                        picks.push(ci);
+                        hi = ci + 1;
+                    } else {
+                        picks.clear();
+                        break;
+                    }
+                }
+                if !picks.is_empty() {
+                    for ci in picks {
+                        ranges.push(char_spans[ci].1..char_spans[ci].2);
+                    }
+                    matched_token = true;
+                }
+            }
+
+            // 2d. 错别字容错高亮：高亮与查询词编辑距离最小的词段或驼峰段
+            if !matched_token && tk_chars.len() >= 3 && raw_tk.is_ascii() {
+                let qb = raw_tk.as_bytes();
+                let max_e = if qb.len() >= 6 { 2 } else { 1 };
+                let name_low = name.to_lowercase();
+                if name_low.is_ascii() && name_low.len() == name.len() {
+                    let nb = name_low.as_bytes();
+                    for_each_ascii_word_segment(name, &name_low, 12, |seg_start, end| {
+                        if bounded_osa(qb, &nb[seg_start..end], max_e, true).is_some() {
+                            let hl_end = (seg_start + qb.len()).min(end);
+                            ranges.push(seg_start..hl_end);
+                            return false;
+                        }
+                        true
+                    });
+                }
+            }
+        }
+    }
+
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if r.start >= r.end || !name.is_char_boundary(r.start) || !name.is_char_boundary(r.end) {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if r.start <= last.end {
+                last.end = last.end.max(r.end);
+                continue;
+            }
+        }
+        merged.push(r);
+    }
+    merged
 }
 
 fn looks_like_dir_fast(p: &Path) -> bool {
@@ -3025,7 +4083,6 @@ fn build_arena_from_mft_with_retained(
     // state: 0=未定, 1=保留, 2=排除/范围外/孤立
     let mut state = vec![0u8; n];
     let mut path_stack: Vec<usize> = Vec::with_capacity(64);
-    let mut excluded_dir_keys: HashSet<u64> = HashSet::new();
     let mut lower_buf = String::with_capacity(128);
 
     for i in 0..n {
@@ -3055,11 +4112,7 @@ fn build_arena_from_mft_with_retained(
 
             if r.is_dir {
                 to_lower_into(name, &mut lower_buf);
-                if excludes.contains(lower_buf.as_str())
-                    || (lower_buf.starts_with('.') && lower_buf != ".gemini")
-                    || lower_buf.starts_with('$')
-                {
-                    excluded_dir_keys.insert(my_key);
+                if excludes.contains(lower_buf.as_str()) || lower_buf.starts_with('$') {
                     state[cur] = 2;
                     break 2;
                 }
@@ -3100,10 +4153,6 @@ fn build_arena_from_mft_with_retained(
         state[cur] = final_state;
         for &node_i in &path_stack {
             state[node_i] = final_state;
-            if final_state == 2 && raw_recs[node_i].is_dir {
-                excluded_dir_keys
-                    .insert(make_frn_key(raw_recs[node_i].vol, raw_recs[node_i].rec_num));
-            }
         }
     }
     drop(dir_key_to_raw);
@@ -3155,7 +4204,6 @@ fn build_arena_from_mft_with_retained(
     store.py_arena.reserve(cjk_py.len() * 24 + retained_est * 4);
     store.dir_frn_to_idx.reserve((kept_cnt + retained_est) / 6 + 64);
     store.allowed_root_keys = allowed_root_keys;
-    store.excluded_dir_keys = excluded_dir_keys;
     store.vol_cursors = vol_cursors;
     store.scope_hash = scope_hash;
     store.vol_scope_hashes = vol_scope_hashes.to_vec();
@@ -3361,11 +4409,6 @@ fn build_arena_from_mft_with_retained(
                     store.allowed_root_keys.insert(k);
                 }
             }
-            for &k in &old.excluded_dir_keys {
-                if retained_vols.contains(&((k >> 48) as u8)) {
-                    store.excluded_dir_keys.insert(k);
-                }
-            }
         }
     }
 
@@ -3418,11 +4461,17 @@ fn apply_usn_upserts(
             if r.is_dir {
                 to_lower_into(raw_name, &mut lower_buf);
                 if !store.allowed_root_keys.contains(&key)
-                    && (excludes.contains(lower_buf.as_str())
-                        || (lower_buf.starts_with('.') && lower_buf != ".gemini")
-                        || lower_buf.starts_with('$'))
+                    && (excludes.contains(lower_buf.as_str()) || lower_buf.starts_with('$'))
                 {
-                    store.excluded_dir_keys.insert(key);
+                    // 若已收录目录被原地改名为排除目录名（如 foo -> node_modules），将其移出白名单并标记删除
+                    if let Some(old_idx) = store.dir_frn_to_idx.remove(&key) {
+                        let node = &mut store.nodes[old_idx as usize];
+                        if (node.flags() & FLAG_DELETED) == 0 {
+                            node.flags_vol |= FLAG_DELETED;
+                            store.live_count = store.live_count.saturating_sub(1);
+                            changed = true;
+                        }
+                    }
                     continue;
                 }
             } else if is_os_placeholder_file(raw_name)
@@ -3441,15 +4490,9 @@ fn apply_usn_upserts(
                 NO_PARENT
             } else {
                 let pkey = make_frn_key(r.vol, r.parent_num);
-                if store.excluded_dir_keys.contains(&pkey) {
-                    if r.is_dir {
-                        store.excluded_dir_keys.insert(key);
-                    }
-                    continue;
-                }
                 match store.dir_frn_to_idx.get(&pkey).copied() {
                     Some(pidx) => pidx,
-                    None => continue, // 父目录不在用户索引范围或处于排除子树内
+                    None => continue, // 父目录不在用户索引白名单内（含全部排除子树）
                 }
             };
 
@@ -3567,8 +4610,11 @@ fn apply_usn_deletes(data: &[u8], store_ref: &Arc<RwLock<ArenaStore>>) -> bool {
             ]);
             off += 16;
             let key = make_frn_key(vol, rec_num);
-            store.excluded_dir_keys.remove(&key);
             if let Some(idx) = store.lookup_frn_idx(key) {
+                let is_dir = (store.nodes[idx as usize].flags() & FLAG_DIR) != 0;
+                if is_dir {
+                    store.dir_frn_to_idx.remove(&key);
+                }
                 let node = &mut store.nodes[idx as usize];
                 if (node.flags() & FLAG_DELETED) == 0 {
                     node.flags_vol |= FLAG_DELETED;
@@ -3616,10 +4662,7 @@ fn build_store_via_walkdir(cfg: &AppConfig) -> ArenaStore {
                     }
                     let name = e.file_name().to_string_lossy();
                     let low = name.to_lowercase();
-                    if excludes.contains(&low) {
-                        return false;
-                    }
-                    if e.file_type().is_dir() && low.starts_with('.') && low != ".gemini" {
+                    if excludes.contains(&low) || low.starts_with('$') {
                         return false;
                     }
                     true
@@ -4313,5 +5356,235 @@ mod tests {
             t_restore.elapsed().as_secs_f64() * 1000.0
         );
         std::thread::sleep(Duration::from_millis(300));
+    }
+
+    #[test]
+    fn test_filter_syntax_and_frecency_promotion() {
+        let entries: &[(u8, u64, u64, bool, &str, u32)] = &[
+            (b'D', 100, ROOT_RECORD, true, "2026", 1000),
+            (b'D', 101, 100, true, "伺服项目", 1001),
+            (b'D', 102, 101, false, "伺服手册.pdf", 2000),
+            (b'D', 103, 101, false, "伺服图纸.dxf", 2001),
+            (b'D', 104, 101, false, "伺服清单.xlsx", 2002),
+            (b'D', 110, ROOT_RECORD, true, "2025", 900),
+            (b'D', 111, 110, false, "伺服手册_旧版.pdf", 1500),
+            (b'D', 120, ROOT_RECORD, true, ".workspace", 1200),
+            (b'D', 121, 120, false, "notes.txt", 1201),
+            (b'D', 130, ROOT_RECORD, true, "智马立绕", 1300),
+            (b'D', 131, ROOT_RECORD, true, "智马测试", 1301),
+        ];
+        let mut raw_recs = Vec::new();
+        let mut raw_names = Vec::new();
+        for &(vol, rec, parent, is_dir, name, mtime) in entries {
+            let off = raw_names.len() as u32;
+            raw_names.extend_from_slice(name.as_bytes());
+            raw_recs.push(RawMftRec {
+                rec_num: rec,
+                parent_num: parent,
+                mtime_mins: mtime,
+                name_off: off,
+                name_len: name.len() as u16,
+                vol,
+                is_dir,
+            });
+        }
+        let mut cfg = AppConfig::generate_default();
+        cfg.index_roots = vec![r"D:\".into(), r"D:\.workspace".into()];
+        cfg.shortcuts.clear();
+        let excludes = build_mft_exclude_set(&cfg);
+        let store = build_arena_from_mft(
+            &raw_recs,
+            &raw_names,
+            &cfg,
+            &excludes,
+            Vec::new(),
+            compute_scope_hash(&cfg),
+        );
+        let idx = FileIndex {
+            store: Arc::new(RwLock::new(store)),
+            is_scanning: Arc::new(AtomicBool::new(false)),
+            backend: Arc::new(AtomicU8::new(IndexBackend::NtfsMft as u8)),
+            mft_listener_active: Arc::new(AtomicBool::new(true)),
+            session_gen: Arc::new(AtomicU64::new(1)),
+            active_pipe_handle: Arc::new(AtomicIsize::new(0)),
+            snapshot_dirty: Arc::new(AtomicBool::new(false)),
+            event_tx: Arc::new(RwLock::new(None)),
+        };
+        let rec = RecentStore::default();
+
+        // 1. *.pdf 伺服：仅返回 .pdf
+        let pdf_hits = idx.search("*.pdf 伺服", &cfg, &rec, false, 10);
+        assert_eq!(pdf_hits.len(), 2);
+        assert!(pdf_hits.iter().all(|h| h.name.ends_with(".pdf")));
+
+        // 2. ext:dxf,xlsx 伺服：多后缀匹配
+        let multi_ext = idx.search("ext:dxf,xlsx 伺服", &cfg, &rec, false, 10);
+        assert_eq!(multi_ext.len(), 2);
+        assert!(multi_ext.iter().any(|h| h.name == "伺服图纸.dxf"));
+        assert!(multi_ext.iter().any(|h| h.name == "伺服清单.xlsx"));
+
+        // 3. dir: 伺服：仅返回目录
+        let dir_hits = idx.search("dir: 伺服", &cfg, &rec, false, 10);
+        assert_eq!(dir_hits.len(), 1);
+        assert_eq!(dir_hits[0].name, "伺服项目");
+        assert_eq!(dir_hits[0].kind, ShortcutKind::Folder);
+
+        // 4. f: 伺服：仅返回文件
+        let file_hits = idx.search("f: 伺服", &cfg, &rec, false, 10);
+        assert!(file_hits.len() >= 4);
+        assert!(file_hits.iter().all(|h| h.kind != ShortcutKind::Folder));
+
+        // 5. 2026\ *.pdf：路径段 + 后缀联合过滤
+        let path_pdf = idx.search(r"2026\ *.pdf", &cfg, &rec, false, 10);
+        assert_eq!(path_pdf.len(), 1);
+        assert_eq!(path_pdf[0].name, "伺服手册.pdf");
+
+        // 6. 点开头目录 .workspace 绝不被误判成后缀过滤！
+        let dot_hits = idx.search(".workspace", &cfg, &rec, false, 10);
+        assert!(dot_hits.iter().any(|h| h.name == ".workspace"));
+
+        // 7. Frecency 习惯学习：对 "zm" 记录偏好「智马测试」后，立刻顶到第 1 位！
+        let mut frec = FrecencyStore::default();
+        frec.entries.push(crate::config::FrecencyEntry {
+            query: "zm".into(),
+            target: r"d:\智马测试".into(),
+            score: 2.0,
+            last_used_mins: now_unix_mins(),
+        });
+        let zm_hits = idx.search_with_frecency("zm", &cfg, &rec, Some(&frec), false, 10);
+        assert!(!zm_hits.is_empty());
+        assert_eq!(
+            zm_hits[0].name, "智马测试",
+            "frecency should promote preferred choice to #1, got: {:?}",
+            zm_hits.iter().map(|h| &h.name).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_fuzzy_word_boundary_typo_rescue_and_highlights() {
+        let entries: &[(u8, u64, u64, bool, &str, u32)] = &[
+            (b'D', 200, ROOT_RECORD, false, "Listary.exe", 2000),
+            (b'D', 201, ROOT_RECORD, false, "QuickJump.exe", 2001),
+            (b'D', 202, ROOT_RECORD, false, "aquarium_jpeg.png", 2002),
+            (b'D', 203, ROOT_RECORD, false, "DIADesigner.exe", 2003),
+            (b'D', 204, ROOT_RECORD, false, "WeChat.exe", 2004),
+            (b'D', 205, ROOT_RECORD, true, "温岭正马立绕", 2005),
+            (b'D', 206, ROOT_RECORD, true, "折弯机工程", 2006),
+            (b'D', 207, ROOT_RECORD, false, "DJ-307DSP_粗修.dpa", 2007),
+            (b'D', 208, ROOT_RECORD, true, ".vscode", 2008),
+            (b'D', 209, 208, false, "settings.json", 2009),
+            (b'D', 210, ROOT_RECORD, true, "xwechat_files", 2010),
+            (b'D', 211, 210, false, "客户图纸.pdf", 2011),
+        ];
+        let mut raw_recs = Vec::new();
+        let mut raw_names = Vec::new();
+        for &(vol, rec, parent, is_dir, name, mtime) in entries {
+            let off = raw_names.len() as u32;
+            raw_names.extend_from_slice(name.as_bytes());
+            raw_recs.push(RawMftRec {
+                rec_num: rec,
+                parent_num: parent,
+                mtime_mins: mtime,
+                name_off: off,
+                name_len: name.len() as u16,
+                vol,
+                is_dir,
+            });
+        }
+        let mut cfg = AppConfig::generate_default();
+        cfg.index_roots = vec![r"D:\".into()];
+        cfg.shortcuts.clear();
+        let excludes = build_mft_exclude_set(&cfg);
+        let store = build_arena_from_mft(
+            &raw_recs,
+            &raw_names,
+            &cfg,
+            &excludes,
+            Vec::new(),
+            compute_scope_hash(&cfg),
+        );
+        let idx = FileIndex {
+            store: Arc::new(RwLock::new(store)),
+            is_scanning: Arc::new(AtomicBool::new(false)),
+            backend: Arc::new(AtomicU8::new(IndexBackend::NtfsMft as u8)),
+            mft_listener_active: Arc::new(AtomicBool::new(true)),
+            session_gen: Arc::new(AtomicU64::new(1)),
+            active_pipe_handle: Arc::new(AtomicIsize::new(0)),
+            snapshot_dirty: Arc::new(AtomicBool::new(false)),
+            event_tx: Arc::new(RwLock::new(None)),
+        };
+        let rec = RecentStore::default();
+
+        // 1. 点开头目录 .vscode 与微信 xwechat_files 默认不再擅自排除
+        assert!(idx.search("settings.json", &cfg, &rec, false, 10).iter().any(|h| h.target.contains(".vscode")));
+        assert!(idx.search("客户图纸", &cfg, &rec, false, 10).iter().any(|h| h.target.contains("xwechat_files")));
+
+        // 2. 词边界模糊匹配：qj 应把 QuickJump 排在 aquarium_jpeg 之前；中英混排 307dpa 也能命中
+        let qj = idx.search("qj", &cfg, &rec, false, 10);
+        assert_eq!(qj.first().map(|h| h.name.as_str()), Some("QuickJump.exe"));
+        let dpa = idx.search("307dpa", &cfg, &rec, false, 10);
+        assert!(dpa.iter().any(|h| h.name == "DJ-307DSP_粗修.dpa"));
+
+        // 3. 错别字 / 换位 / 拼音模糊音 / 汉字错字容错
+        assert!(idx.search("listray", &cfg, &rec, false, 10).iter().any(|h| h.name == "Listary.exe"));
+        assert!(idx.search("wecaht", &cfg, &rec, false, 10).iter().any(|h| h.name == "WeChat.exe"));
+        assert!(idx.search("desagn", &cfg, &rec, false, 10).iter().any(|h| h.name == "DIADesigner.exe"));
+        assert!(idx.search("zhnegma", &cfg, &rec, false, 10).iter().any(|h| h.name == "温岭正马立绕"));
+        assert!(idx.search("zengma", &cfg, &rec, false, 10).iter().any(|h| h.name == "温岭正马立绕"));
+        assert!(idx.search("折湾机", &cfg, &rec, false, 10).iter().any(|h| h.name == "折弯机工程"));
+        assert!(idx.search("calclator", &cfg, &rec, false, 10).iter().any(|h| h.name == "计算器"));
+
+        // 4. 高亮区间全部合法落在 UTF-8 字符边界并精准命中对应片段
+        let hl_py = compute_match_highlights("温岭正马立绕", "zm");
+        let hl_py_txt: String = hl_py.iter().map(|r| &"温岭正马立绕"[r.clone()]).collect();
+        assert_eq!(hl_py_txt, "正马");
+
+        let hl_pdf = compute_match_highlights("客户图纸.pdf", "*.pdf 图纸");
+        let hl_pdf_txt: String = hl_pdf.iter().map(|r| &"客户图纸.pdf"[r.clone()]).collect();
+        assert_eq!(hl_pdf_txt, "图纸.pdf");
+
+        let hl_typo = compute_match_highlights("Listary.exe", "listray");
+        assert!(!hl_typo.is_empty());
+        assert_eq!(&"Listary.exe"[hl_typo[0].clone()], "Listary");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_fuzzy_typo_real_qjc() {
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let qjc = PathBuf::from(&local).join("QuickJump").join("index.qjc");
+        let cfg_path = PathBuf::from(&local).join("QuickJump").join("config.toml");
+        let cfg_text = fs::read_to_string(&cfg_path).expect("read live config.toml");
+        let cfg: AppConfig = toml::from_str(&cfg_text).expect("parse live config.toml");
+        let scope_hash = compute_scope_hash(&cfg);
+        let vh = compute_vol_scope_hashes(&cfg);
+        let t_load = Instant::now();
+        let store = ArenaStore::load_from_file(&qjc, scope_hash, &vh).expect("load live index.qjc");
+        println!(
+            "Loaded live index.qjc: {} items in {:.1}ms",
+            store.live_count,
+            t_load.elapsed().as_secs_f64() * 1000.0
+        );
+        let idx = FileIndex {
+            store: Arc::new(RwLock::new(store)),
+            is_scanning: Arc::new(AtomicBool::new(false)),
+            backend: Arc::new(AtomicU8::new(IndexBackend::NtfsMft as u8)),
+            mft_listener_active: Arc::new(AtomicBool::new(true)),
+            session_gen: Arc::new(AtomicU64::new(1)),
+            active_pipe_handle: Arc::new(AtomicIsize::new(0)),
+            snapshot_dirty: Arc::new(AtomicBool::new(false)),
+            event_tx: Arc::new(RwLock::new(None)),
+        };
+        let rec = RecentStore::default();
+        for q in [
+            "zhengma", "折弯机", "qj", "307dpa", "listray", "chorme", "wecaht", "zhnegma", "zengma",
+            "折湾机", "desagn", "*.pdf",
+        ] {
+            let t0 = Instant::now();
+            let hits = idx.search_with_frecency(q, &cfg, &rec, None, false, 50);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let top3: Vec<&str> = hits.iter().take(3).map(|h| h.name.as_str()).collect();
+            println!("query={:<10} {:>6.2}ms | hits={:<2} | top3={:?}", q, ms, hits.len(), top3);
+        }
     }
 }
